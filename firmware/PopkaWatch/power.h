@@ -87,7 +87,7 @@
 #define FN_WAKE_RAISE 1
 #define FN_WAKE_BTN 1
 #endif
-enum { FN_NOTHING, FN_SCREEN_OFF, FN_LOCK, FN_AMBIENT };  // what a button does
+enum { FN_NOTHING, FN_SCREEN_OFF, FN_LOCK, FN_AMBIENT, FN_AGENT_BTN };  // what a button does (FN_AGENT_BTN: the assistant — talk.h)
 #define PW_AWAKE 180        // the panel awake: HaloWatch's default brightness
 #define PW_AOD_SCALE 0.95f  // Always On and dark: everything 5 % smaller
 #define PW_LISTEN_S 3       // locked: awake this long after a wake-up, for the button's long press
@@ -264,6 +264,15 @@ static void pw_lock_set(bool on, int btn) {
   LOG("%s\n", on ? "locked" : "unlocked");
 }
 
+// The Agent on a button (FN_AGENT_BTN): awake — the watch face and the assistant listening at once (talk.h tk_button)
+static void pw_agent() {
+#if HAS_TALK
+  if (pw_mode == PW_FADING) pw_mode = PW_ACTIVE, pw_amb.target = 0;  // (on its way to dark or Always On: back to the screen)
+  if (!halo_nav_on_face() || halo_nav_over()) halo_nav_home_now();
+  tk_button();
+#endif
+}
+
 // A button pressed (1 — BOOT, 2 — PWR; held — its long press) with what it does
 static void pw_button(int btn, int fn, bool held, int64_t now) {
   if (pw_locked) {  // only the long press of the button that locked (a new press, not the one that locked): back
@@ -273,9 +282,13 @@ static void pw_button(int btn, int fn, bool held, int64_t now) {
   }
   if (held) return;
   if (pw_mode == PW_AOD || pw_mode == PW_DARK) {  // asleep: a press only wakes — if buttons do (Wake up)
-    if (pw_wake_btn) pw_wake(0);
+    if (pw_wake_btn) {
+      pw_wake(0);
+      if (fn == FN_AGENT_BTN) pw_agent();  // (BOOT = Agent: this press wakes and asks at once)
+    }
     return;
   }
+  if (fn == FN_AGENT_BTN) return pw_agent();
   if (fn == FN_LOCK) {  // into Always On, locked — from anywhere (from dark too: the panel on, straight to its level)
     pw_lock_set(true, btn);
     if (!halo_display_is_on()) halo_display_on(true);
@@ -522,6 +535,7 @@ static void power_tick(float dt) {
         halo_sleep_on_usb(false), pw_wake(PW_WAKE_CMD);
       } else if (w && w != HALO_WAKE_TIMER && !pw_locked && pw_wakes(w) && !(w == HALO_WAKE_TOUCH && palm) && !(w == HALO_WAKE_MOTION && hush)) {
         pw_wake(w);
+        if (w == HALO_WAKE_BOOT && pw_boot == FN_AGENT_BTN) pw_agent();  // (BOOT = Agent: the wake press asks at once)
       } else {
         pw_refused(w, palm);
 #if PW_STILL
@@ -554,8 +568,10 @@ static void power_tick(float dt) {
         if (!halo_asleep()) pw_sleep();
         break;
       }
-      if (w && pw_wakes(w) && !(w == HALO_WAKE_TOUCH && palm) && !(w == HALO_WAKE_MOTION && hush)) pw_wake(w);
-      else if (w && !halo_asleep()) pw_refused(w, palm), pw_sleep();  // (a way that is off, or the palm's own hand)
+      if (w && pw_wakes(w) && !(w == HALO_WAKE_TOUCH && palm) && !(w == HALO_WAKE_MOTION && hush)) {
+        pw_wake(w);
+        if (w == HALO_WAKE_BOOT && pw_boot == FN_AGENT_BTN) pw_agent();  // (BOOT = Agent: the wake press asks at once)
+      } else if (w && !halo_asleep()) pw_refused(w, palm), pw_sleep();  // (a way that is off, or the palm's own hand)
       break;
   }
   if (ota_state && pw_mode != PW_ACTIVE && !pw_locked) pw_wake(PW_WAKE_CMD);  // (a firmware coming: its screen seen)

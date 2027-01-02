@@ -525,6 +525,30 @@ static void tk_leave(TkRun &M) {
   M.ph = TP_LEAVE, M.held = false, M.auto_up = false;
   M.drag_scroll = M.drag_back = false, M.chat_scroll_v = 0, M.chat_follow = true;
 }
+
+// The Agent on a button (power.h: BOOT or PWR set to Agent): a press opens it and listens on its own — the phrase ends
+// in silence as the follow-up listening does (cloud); a press while it listens sends the question at once; after an
+// answer a press asks a new one (a press while it thinks or answers is ignored)
+static void tk_button() {
+  if (!tk_alive()) return (void)LOG("talk: no Agent in the project\n");
+  TkRun &M = *tk;
+  if (M.ph == TP_LISTEN) {
+    M.follow = false;
+    if (M.live) tk_letgo(M), LOG("talk: button — the question sent\n");
+    return;
+  }
+  if (M.ph == TP_THINK || M.ph == TP_ANSWER) return;
+#if HAS_AGENT_CLOUD
+  if (!wxv_speaking() && wxv_can_follow() && wxv_arm_follow()) {
+    tk_listen(M);
+    if (M.ph == TP_LISTEN) M.held = false, M.follow = M.live, M.auto_up = !M.live, LOG("talk: button — listening\n");
+    return;
+  }
+#endif
+  tk_listen(M);  // (the phone's relay or the demo: a press while it listens sends the question)
+  M.held = false, M.follow = false, M.auto_up = !M.live;
+  LOG("talk: button — listening\n");
+}
 #if HAS_AGENT_CLOUD
 static void tk_chat_jump_bottom(TkRun &M) {
   M.chat_follow = true, M.chat_scroll_v = 0;

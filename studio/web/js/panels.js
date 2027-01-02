@@ -2442,7 +2442,7 @@ function wakeGroup() {
 
 // What a button does: nothing, the screen off, Always On (the button again — back), Always On locked (its long press —
 // back)
-const PRESS = [['none', 'Nothing'], ['off', 'Screen off'], ['aod', 'Always On'], ['lock', 'Lock']];
+const PRESS = [['none', 'Nothing'], ['off', 'Screen off'], ['aod', 'Always On'], ['lock', 'Lock'], ['agent', 'Agent']];
 function pressOf(id) {
   // (a one-button board, its passport's "one_button": BOOT's click turns the screens, this is its long press — never nothing)
   const one = id === 'boot' && !!BOARD.one_button, press = one ? PRESS.filter(([v]) => v !== 'none') : PRESS;

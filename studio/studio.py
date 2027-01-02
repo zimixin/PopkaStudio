@@ -2123,7 +2123,7 @@ def clean_functions(project):
                 f[way] = int(min(max(float(got.get(way, f[way])), 0), 1439))
             f["days"] = (int(got.get("days", f["days"])) & 127) or 127
         elif "act" in f:
-            f["act"] = got.get("act") if got.get("act") in ("off", "aod", "lock") else f["act"]
+            f["act"] = got.get("act") if got.get("act") in ("off", "aod", "lock", "agent") else f["act"]
         elif "every" in f:
             f["every"] = int(min(max(float(got.get("every", f["every"])), 0), 180))
             f["beacon"] = int(min(max(float(got.get("beacon", 0) or 0), 0), 1)) if passport(project.get("board")).get("beacon") else 0
@@ -4373,11 +4373,12 @@ def write_sketch(project, folder, meta=None):
         wifi = False
     stscreen = any(layer["type"] in STEPS_SCREEN for layer in all_layers)
     steps = any(uses_steps(layer, rect) for layer in all_layers)  # (the pedometer runs)
-    act = lambda f: 0 if not f["on"] else {"off": 1, "lock": 2, "aod": 3}[f["act"]]
+    act = lambda f: 0 if not f["on"] else {"off": 1, "lock": 2, "aod": 3, "agent": 4}[f["act"]]
     without = passport(project.get("board")).get("without", [])  # (what this board has not got)
     can_raise = fn["aod"]["raise"] and not steps and "raise" not in without
     h += ["// The Functions (power.h): Always On when idle, after idle s, the panel in it (of 255); BOOT and PWR: 0 — nothing,",
-          "// 1 — the screen off, 2 — lock (Always On, the touch off; a long press of that button unlocks), 3 — Always On",
+          "// 1 — the screen off, 2 — lock (Always On, the touch off; a long press of that button unlocks), 3 — Always On,",
+          "// 4 — the Agent (the assistant opens on the face and listens; a press again sends / asks a new question)",
           f"#define FN_AOD {1 if fn['aod']['on'] else 0}", f"#define FN_AOD_IDLE {fn['aod']['idle']}",
           f"#define FN_AOD_BRIGHT {fn['aod']['bright']}",
           f"#define FN_AOD_HOME {1 if fn['aod']['home'] else 0} // out of Always On on the watch face (1) or where it was",
