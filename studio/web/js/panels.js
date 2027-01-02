@@ -9,7 +9,7 @@ import {
   pagesOf, pageName, weatherPaged,
   LISTED, listed, moveInList, newLayer, FACE_SCREEN, FUNCTIONS, fnOf, setFn, ZONES, timeOf, setTime, citiesOf, unitsOf,
   setWeather, WX_MAX, moveCity, isGallery, galleryFor, SECTIONS, sectionParts, sectionPart, addSection, addAbout, DEVS, SECTION_PATH, titleOf, subGallery, keepHead, gamesGallery, newList, stepsSet, STEP_FAMILY,
-  savedFaces, saveFace, removeFace, faceLayers, ofFace, faceScreen, putFace, SWIPES, swipeOf, setSwipe, swipeWords, GAL_LOOKS, galLooks, WX_LOOKS, wxLook,
+  savedFaces, saveFace, removeFace, faceLayers, ofFace, faceScreen, putFace, SWIPES, swipeOf, setSwipe, swipeWords, SWIPE_DIRS, swipesOf, setSwipeTarget, GAL_LOOKS, galLooks, WX_LOOKS, wxLook,
   roomFor, relayClock, relaySizes, WXW, wxLooksOf, FACE_PRESETS, FOUR_SIDES, CURVES, INFOS, PIXEL_ART, SHADE_LOOKS, CLOCK_LOOKS, clockLook,
   RADIO_PARTS, isRadio, allowedOn, RADIO_LINKED, radioTarget, AGENT_LOOKS, AGENT_MOODS, PRESENCE_LOOKS, WFACE_PARTS, WFACE_FACES, WFACE_MORE, WFACE_SHOWS, WFACE_ALIGN, WFACE_DIMS, wfaceCan, wfaceMute, vpartOf, VACUUM_ORDERS, orderName,
   MORPH_PICS, MORPH_WX, MORPH_FLY, MORPH_PALS, MORPH_DENS, MORPH_LANGS, FLOW_FACES, FLOW_BGS, FLOW_PAIRS, FLOW_PARTS, FLOW_PFONTS, FLOW_PDOTS, FLOW_PBIG, FLOW_WVIEWS, FLOW_WSKIES, FLOW_PLOOKS, FLOW_PTOPS, FLOW_AVARS, FLOW_ATEXTS, FLOW_AVOICES, FLOW_ASIZES, setFlowParts, SHIFT_LOOKS, SHIFT_TEMPOS,
@@ -23,6 +23,7 @@ import {
   marksOf, MARK_SIZE, sz, toDisc,
 } from './shade.js';
 import { openWifi, needWifi } from './wifi.js';
+import { openAgent } from './agent.js';
 import { made, pieces, pieceOf, layerPieces, shelfScreens, showScreen, fits as pieceFits, pieceName, pieceAbout, say, valueOf, troubleOf, placeOf, newPiece, copyPiece, openFolder } from './pieces.js';
 import { clipsGroup, streamGroup } from './video.js';
 import { T, RU } from './i18n.js';
@@ -358,11 +359,31 @@ const itemsOf = (cat) => [...cat.items.filter(fits), ...pieceKeys(cat).filter(in
 const devCat = (id, cat) => id === 'faces' && cat.name === DEV && !fromYoutube();
 const itemsOf_some = (cat) => itemsOf(cat).length > 0;
 const qsCat = (id, cat) => SHADE_OWN && id === 'app' && cat.name === 'Shade';  // (the watch's own panel: its presets)
+// AI assistant: settings, sessions and long-term memory — tiles in Services → Agent (same look as the other tiles)
+const AI_ICON = {
+  settings: '<svg viewBox="0 0 16 16"><path d="M2.5 4.5h5M10.5 4.5h3M2.5 8h1.5M7 8h6.5M2.5 11.5h6.5M12 11.5h1.5"/><circle cx="9" cy="4.5" r="1.4"/><circle cx="5.5" cy="8" r="1.4"/><circle cx="10.5" cy="11.5" r="1.4"/></svg>',
+  sessions: '<svg viewBox="0 0 16 16"><path d="M2.5 3.5h7a1.5 1.5 0 0 1 1.5 1.5v3.5A1.5 1.5 0 0 1 9.5 10H6l-2.5 2v-2A1.5 1.5 0 0 1 2 8.5V5a1.5 1.5 0 0 1 1.5-1.5z"/><path d="M11.5 6.5H12A1.5 1.5 0 0 1 13.5 8v2.5A1.5 1.5 0 0 1 12 12h-.5v1.5L9.5 12"/></svg>',
+  memory: '<svg viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="2.2"/><path d="M6 6.2h4M6 8h4M6 9.8h2.4"/></svg>',
+};
+function aiTile(icon, label, title, tab) {
+  const b = h('button', { class: 'tool', title }, h('span', { class: 'tool-pic', html: AI_ICON[icon] }), T(label));
+  b.addEventListener('click', () => openAgent(tab));
+  return b;
+}
+const aiTiles = () => [
+  aiTile('settings', 'AI settings', T('AI settings — provider, API key, models and prices'), 'settings'),
+  aiTile('sessions', 'AI sessions', T('AI sessions — the conversation history on the board, view and continue'), 'sessions'),
+  aiTile('memory', 'AI memory', T('AI memory — what the assistant remembers about you'), 'memory'),
+];
 const shelfCats = (stage, id) => SHELVES[id].map((cat) => qsCat(id, cat)
   ? (qsLoadShelf(stage), { cat, n: qsPresets().length, tiles: () => [...qsPresets().map((p) => qsTile(stage, p)), ...(fromYoutube() ? [] : [qsAddTile(stage)])] })
   : saved_(id, cat)
   ? { cat, n: savedFaces().length, tiles: () => [...savedFaces().map((f) => onWatch(savedFaceCard(stage, f), home().face === 'saved:' + f.id ? [home().name] : [])), ...(fromYoutube() ? [] : [addFaceCard(stage)])] }
-  : { cat, n: itemsOf(cat).length, tiles: () => [...itemsOf(cat).map((key, i) => tile(stage, key, i)), ...(devCat(id, cat) ? [newPieceCard(stage)] : [])] })
+  : (() => {
+    const ai = id === 'app' && cat.name === 'Agent' && !fromYoutube();
+    return { cat, n: itemsOf(cat).length + (ai ? aiTiles().length : 0),
+      tiles: () => [...itemsOf(cat).map((key, i) => tile(stage, key, i)), ...(ai ? aiTiles() : []), ...(devCat(id, cat) ? [newPieceCard(stage)] : [])] };
+  })())
   .filter((c) => (saved_(id, c.cat) && !fromYoutube()) || devCat(id, c.cat) || c.n);  // (a category with nothing to add now — gone: Radio's parts only with a Radio screen)
 
 // The content closes by folding back to the left (shelf-close), then it is gone; another folder's — at once
@@ -2114,7 +2135,14 @@ function layerProps(stage, l) {
     h('div', { class: 'group' }, h('h3', {}, 'Answer'),
       px('Question size', 'tk_tsize', 10, 40), px('Size', 'tk_asize', 14, 48),
       ...(ROUND ? [px('Top', 'tk_top', 0, 160), px('Gap', 'tk_gap', 0, 160)]  // (a round screen: the text follows the glass — talk.h TK_FIT)
-        : [px('Left', 'tk_left', 0, 160), px('Right', 'tk_right', 0, 160), px('Top', 'tk_top', 0, 160)]), px('Bottom', 'tk_bottom', 0, 200)));
+        : [px('Left', 'tk_left', 0, 160), px('Right', 'tk_right', 0, 160), px('Top', 'tk_top', 0, 160)]), px('Bottom', 'tk_bottom', 0, 200)),
+    ...(BOARD.id === 'lcd185b' ? [h('div', { class: 'group' }, h('h3', {}, 'Interaction'),  // (the cloud assistant: talk.h TkCfg, color3 bits)
+      choice('Reply', l.tk_speak === false ? 'text' : 'both', [['both', T('Text + voice')], ['text', T('Text only')]],
+        (v) => change(() => { l.tk_speak = v !== 'text'; }, { structure: true })),
+      choice('Auto-close', String(l.tk_close ?? 0), [['0', T('Never')], ['10', T('{0} s', 10)], ['16', T('{0} s', 16)],
+        ['30', T('{0} s', 30)], ['60', T('{0} s', 60)]], (v) => change(() => { l.tk_close = Number(v); }, { structure: true })),
+      h('div', { class: 'switch-row' }, h('label', {}, 'Listen after answer'),
+        toggle(!!l.tk_follow, (v) => change(() => { l.tk_follow = v; }, { structure: true }), 'Listen after answer')))] : []));
   } else if (l.type === 'kpart') {  // a part of the Agent's screens: its place (dragged), its size, its colors (21 Dec 2026, the user's word)
     const [part, name, , shape, cols] = kpartOf(l);
     const ag = scr.layers.find((q) => q.type === 'talk');  // (a text's size and margins are the Agent's: its fonts, its numbers)
@@ -2309,8 +2337,23 @@ function mainProps(stage, m) {
   return [
     head(ICON.gallery, `${home().name} → ${m.name}`, swipeLabel(),
       { title: 'Remove', fn: () => { change((p) => { p.main = null; }, { structure: true }); select(null); } }),
-    h('div', { class: 'group' }, mainChoice(stage), swipeWays(stage)),
+    swipesGroup(stage),
   ];
+}
+
+// The face's swipes: each direction (up, down, left, right) opens its own screen of the project, the quick settings
+// panel (the shade) or nothing
+function swipesGroup(stage) {
+  const cur = swipesOf();
+  const shadeOn = home().layers.some((l) => l.type === 'shade' && !l.hidden);
+  const opts = [['', T('Nothing')], ...(shadeOn ? [['shade', T('Shade')]] : []),
+    ...screens().filter((s) => s !== home() && !s.wf && !talkPaged(s)).map((s) => [s.id, s.name])];
+  const names = { up: 'Swipe up', down: 'Swipe down', left: 'Swipe left', right: 'Swipe right' };
+  return h('div', { class: 'group' }, h('h3', {}, 'Swipes'),
+    ...SWIPE_DIRS.map((dir) => choice(names[dir], cur[dir], opts, (v) => {
+      setSwipeTarget(dir, v);
+      renderProps(stage, true);
+    })));
 }
 
 const swipeLabel = () => (swipeOf() === 'side' ? 'Swipe left' : 'Swipe up');
@@ -2560,7 +2603,7 @@ function screenProps(stage, s) {
   return [
     head(face ? ICON.home : isDeck(s) ? ICON.facepick : main ? ICON.gallery : ICON.screen, name, face ? 'Home' : main ? 'Gallery' : s.wf ? 'Watch face' : 'Screen',
       face ? null : { title: 'Delete the screen', fn: () => removeScreen(s.id) }),
-    face ? h('div', { class: 'group' }, mainChoice(stage), mainScreen() ? swipeWays(stage) : null) : null,
+    face ? swipesGroup(stage) : null,
     // A gallery's look (the rectangular watch: gallery_wide.h; none — the way's own, the first)
     !face && BOARD.gallooks && isGallery(s) && s.layers.some((l) => l.type === 'card')
       ? (() => {

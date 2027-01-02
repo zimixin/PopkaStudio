@@ -310,7 +310,7 @@ void halo_audio_keep(bool keep);  // the audio bus kept up when idle
 void halo_audio_park();           // the audio bus off now (when nothing plays)
 int halo_audio_state();           // 0 — never started, 1 — on, 2 — off (halo_audio.cpp)
 #endif
-#ifdef HALO_BATTERY_ADC
+#if defined(HALO_BATTERY_ADC) || defined(HALO_BATTERY_BQ27220)
 bool ht_usb_now();  // the battery and the charger's pin read anew: on USB now (halo_touch.cpp; halo_power.cpp asks on waking)
 #endif
 

@@ -222,7 +222,7 @@ template <class T> static T &pw_cold() {  // (zeros; before setup() too: this co
 // fonts are the watch's: WATCH_APP_FONTS)
 // (and the square 4B on the wall since 7 Dec 2026 — the watch's look one to one; over Wi-Fi: agentnet.h)
 // (the round boards' page draws it too since 21 Dec 2026: the Agent's screens and their parts in the editor)
-#if (defined(HALO_WATCH) || defined(HALO_WATCH_WIDE) || defined(HALO_SQUARE)) && (defined(__EMSCRIPTEN__) || (defined(FN_TALK) && FN_TALK))
+#if (defined(HALO_WATCH) || defined(HALO_WATCH_WIDE) || defined(HALO_SQUARE) || defined(HALO_BOARD_LCD185B)) && (defined(__EMSCRIPTEN__) || (defined(FN_TALK) && FN_TALK))
 #define HAS_TALK 1
 #elif defined(__EMSCRIPTEN__) && defined(HALO_ROUND)
 #define HAS_TALK 1
@@ -234,6 +234,12 @@ template <class T> static T &pw_cold() {  // (zeros; before setup() too: this co
 #define HAS_AGENT_NET 1
 #else
 #define HAS_AGENT_NET 0
+#endif
+// The Agent in the cloud directly over Wi-Fi (agentcloud.h): the LCD 1.85B — OpenAI-compatible STT + LLM + TTS
+#if HAS_TALK && defined(HALO_BOARD_LCD185B) && defined(FN_WIFI) && FN_WIFI && !defined(__EMSCRIPTEN__)
+#define HAS_AGENT_CLOUD 1
+#else
+#define HAS_AGENT_CLOUD 0
 #endif
 #ifndef HAS_TALK_MAP
 #define HAS_TALK_MAP 0
@@ -466,6 +472,28 @@ static FaceScreen *face_table(const FaceIn *in, int n) {
 #else
 #define HAS_SHADE 0
 #endif
+// Swipes on the watch face (layers.h SWIPE_UP/DOWN/LEFT/RIGHT; PopkaStudio's project "swipes"): a screen index,
+// -1 — the quick settings panel, 0 — nothing. An old layers.h without them keeps the gallery up (or left) and the shade
+// down.
+#ifndef SWIPE_UP
+#ifdef MAIN_SIDE
+#define SWIPE_UP 0
+#define SWIPE_LEFT (MAIN_SCREEN > 0 ? MAIN_SCREEN : 0)
+#else
+#define SWIPE_UP (MAIN_SCREEN > 0 ? MAIN_SCREEN : 0)
+#define SWIPE_LEFT 0
+#endif
+#define SWIPE_DOWN -1
+#define SWIPE_RIGHT 0
+#endif
+static inline int swipe_target(uint8_t dir) {
+  return dir == HALO_SW_UP ? SWIPE_UP : dir == HALO_SW_DOWN ? SWIPE_DOWN
+       : dir == HALO_SW_LEFT ? SWIPE_LEFT : SWIPE_RIGHT;
+}
+static inline uint8_t swipe_dir_of(const HaloFinger &f) {
+  if (f.horiz) return f.x < f.x0 ? HALO_SW_LEFT : HALO_SW_RIGHT;
+  return f.y < f.y0 ? HALO_SW_UP : HALO_SW_DOWN;
+}
 
 #ifdef SCREENS_MADE  // (layers.h of a project with Watch faces: made in layers_alloc())
 static FaceScreen *&face_scr = screens;
@@ -1752,9 +1780,29 @@ static HaloScreen level(int d, uint8_t home) {
   return s;
 }
 
-// The gallery — lib/Halo's main screen (none — the face is alone: a swipe up on it leads nowhere)
+// A swipe on the face that opens a screen of the project (the project's swipe targets): the main screen is replaced by
+// that screen (its cards open on top as on the gallery), the transition follows the finger in its direction, back is a
+// swipe down from the top edge or up from the bottom edge
+static bool face_swipe(uint8_t dir) {
+  const int to = swipe_target(dir);
+  if (to <= 0 || to >= face_scr_n) return false;
+  nav_scr[0] = to;
+  halo_nav_begin(level(0, HALO_HOME_BOTH));
+  screen_enter(to);
+  return true;
+}
+// The gallery — lib/Halo's main screen (none — the face is alone: swipes leading nowhere). Any screen the project's
+// swipes lead to makes a main screen; its target is set when the swipe opens it (face_swipe).
 static void gallery_begin() {
-  if (nav_scr[0] > 0 && nav_scr[0] < face_scr_n) halo_nav_begin(level(0, 0));  // to the face — down from the top edge
+  const int t[4] = {SWIPE_UP, SWIPE_DOWN, SWIPE_LEFT, SWIPE_RIGHT};
+  int first = -1;
+  for (int k = 0; k < 4; k++)
+    if (t[k] > 0 && t[k] < face_scr_n) { first = t[k]; break; }
+  if (first > 0) {
+    if (nav_scr[0] <= 0 || nav_scr[0] >= face_scr_n) nav_scr[0] = first;
+    halo_nav_begin(level(0, HALO_HOME_BOTH));  // to the face — a swipe down from the top edge or up from the bottom edge
+  }
+  halo_nav_face_swipes(face_swipe);
 }
 
 // A tap on a card or on the button (gal_update, the frame before): open its screen over the one it is on — as HaloWatch

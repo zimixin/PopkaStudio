@@ -83,7 +83,9 @@ static void live_cmd(const char *a) {
     q.p = strtof(e, &e), q.c3 = strtoul(e, &e, 16), q.p2 = strtof(e, &e), q.p3 = strtof(e, &e);
     char *end;
     const long h = strtol(e, &end, 10);
-    if (end == e || !(q.k > 0.05f && q.k < 10) || fabsf(q.dx) > 1000 || fabsf(q.dy) > 1000) return;  // (cut short)
+    // (the Agent layer keeps -1 for "its own default" in k, so its size may be -1; every other layer's k is a scale > 0)
+    const bool okay_k = kind == FL_TALK ? (q.k >= -1.0f && q.k <= 64.0f) : (q.k > 0.05f && q.k < 10.0f);
+    if (end == e || !okay_k || fabsf(q.dx) > 1000 || fabsf(q.dy) > 1000) return;  // (cut short)
     q.hidden = h != 0;
   }
   portENTER_CRITICAL(&live_mux);

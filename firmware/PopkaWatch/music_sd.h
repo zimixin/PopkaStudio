@@ -23,8 +23,17 @@
 #undef H
 #ifdef HALO_SD_MMC  // (the 1.8: SD_MMC, one data line — the card's CS is on its I/O expander)
 #include <SD_MMC.h>
-#include <driver/gpio.h>
 #define MS_FS SD_MMC
+#ifdef HALO_BOARD_LCD185B
+#include "esp_private/sdmmc_common.h"  // (sdmmc_send_cmd_select_card: the card to standby before the host stops)
+// The Arduino SDMMCFS keeps its card handle protected; this reads it without changing the class (2 Jan 2027)
+struct MsCardPeek : fs::SDMMCFS {
+  static sdmmc_card_t *card() {
+    sdmmc_card_t *fs::SDMMCFS::*m = &MsCardPeek::_card;
+    return SD_MMC.*m;
+  }
+};
+#endif
 #else
 #include <SPI.h>
 #include <SD.h>
@@ -61,6 +70,8 @@ static SPIClass *ms_spi;
 #endif
 static bool ms_card;
 static uint64_t ms_card_mb;
+static bool ms_mounted;             // the card is mounted now (ms_mount; ms_park unmounts it before a real sleep)
+static volatile bool ms_file_open;  // the decoder has a file open (ms_park leaves the card up while it does)
 
 // The fill ↔ the decoder
 static int16_t *ms_pcm;
@@ -231,21 +242,53 @@ static bool ms_wav_probe(File &f, MsFile &m, MuTrack &t) {
   return false;
 }
 
-// The card: mounted, its tracks listed into mu_tracks (by name) — true: it has some
-static bool ms_scan() {
-#if defined(HALO_SD_MMC) && defined(HALO_SD_D1)  // (the LCD 1.85B: four data lines; without the pull-ups — "no card")
-  for (int p : {HALO_SD_CLK, HALO_SD_CMD, HALO_SD_D0, HALO_SD_D1, HALO_SD_D2, HALO_SD_D3})
-    gpio_set_pull_mode((gpio_num_t)p, GPIO_PULLUP_ONLY);
+// The card mounted (or true — mounted already). The card's power has no switch: left mounted, the old 1.9 GB card
+// drew ~11 mA while the board slept (2 Jan 2027: 4.10 -> 3.46 V in 55 h; card out — +0 mA). ms_park unmounts it
+// before a real sleep; the decoder mounts it again for a track (ms_dec_loop)
+static bool ms_mount() {
+  if (ms_mounted) return true;
+#ifdef HALO_SD_MMC
+#ifdef HALO_SD_D1
+  for (int p : {HALO_SD_CLK, HALO_SD_CMD, HALO_SD_D0, HALO_SD_D1, HALO_SD_D2, HALO_SD_D3}) gpio_set_pull_mode((gpio_num_t)p, GPIO_PULLUP_ONLY);
   SD_MMC.setPins(HALO_SD_CLK, HALO_SD_CMD, HALO_SD_D0, HALO_SD_D1, HALO_SD_D2, HALO_SD_D3);
-  if (!SD_MMC.begin("/sd", false, false, SDMMC_FREQ_DEFAULT, 2)) return LOG("sd: no card\n"), false;
-#elif defined(HALO_SD_MMC)
+  if (!SD_MMC.begin("/sd", false, false, SDMMC_FREQ_DEFAULT, 2)) return false;
+#else
   SD_MMC.setPins(HALO_SD_CLK, HALO_SD_CMD, HALO_SD_D0);
-  if (!SD_MMC.begin("/sd", true, false, SDMMC_FREQ_DEFAULT, 2)) return LOG("sd: no card\n"), false;
+  if (!SD_MMC.begin("/sd", true, false, SDMMC_FREQ_DEFAULT, 2)) return false;
+#endif
 #else
   ms_spi = new SPIClass(HSPI);  // SPI3: SPI2 is the display's
   ms_spi->begin(HALO_SD_SCK, HALO_SD_MISO, HALO_SD_MOSI, HALO_SD_CS);
-  if (!SD.begin(HALO_SD_CS, *ms_spi, MS_SPI_HZ, "/sd", 2)) return LOG("sd: no card\n"), false;
+  if (!SD.begin(HALO_SD_CS, *ms_spi, MS_SPI_HZ, "/sd", 2)) return false;
 #endif
+  return ms_mounted = true;
+}
+
+// Before a real sleep (power.h, dark): the card off — nothing holds a file (the decoder closes it when paused or done)
+static void ms_park() {
+  if (!ms_mounted || mu_play || ms_file_open) return;
+#ifdef HALO_BOARD_LCD185B
+  // 2 Jan 2027: unmounted (clock stopped) the card still drew ~12 mA asleep, pins pulled up or let go; CMD0 (idle)
+  // drew 24 mA. CMD7 with RCA 0 — the card deselected (standby), then the host stops
+  if (sdmmc_card_t *c = MsCardPeek::card()) {
+    if (sdmmc_send_cmd_select_card(c, 0) != ESP_OK) LOG("sd: deselect failed\n");
+  }
+#endif
+  MS_FS.end();
+#ifdef HALO_BOARD_LCD185B
+  for (int p : {HALO_SD_CLK, HALO_SD_CMD, HALO_SD_D0, HALO_SD_D1, HALO_SD_D2, HALO_SD_D3}) {
+    gpio_reset_pin((gpio_num_t)p);
+    gpio_set_direction((gpio_num_t)p, GPIO_MODE_INPUT);
+    gpio_set_pull_mode((gpio_num_t)p, GPIO_PULLUP_ONLY);
+  }
+#endif
+  ms_mounted = false;
+  LOG("sd: parked (unmounted)\n");
+}
+
+// The card: mounted, its tracks listed into mu_tracks (by name) — true: it has some
+static bool ms_scan() {
+  if (!ms_mount()) return LOG("sd: no card\n"), false;
   ms_card = true, ms_card_mb = MS_FS.cardSize() >> 20;
   const char *dir = MS_FS.exists("/music") ? "/music" : "/";
   File d = MS_FS.open(dir);
@@ -330,16 +373,18 @@ static void ms_dec_loop(void *) {
   for (;;) {
     if (gen != ms_gen) {  // a new track: the old file closed, the ring emptied (by the fill), the new one opened
       gen = ms_gen;
-      if (f) f.close();
+      if (f) f.close(), ms_file_open = false;
       const int t = ms_want;
       m = t >= 0 && t < mu_n ? &ms_files[t] : nullptr;
-      if (m && (f = MS_FS.open(m->path)) && f.seek(m->at)) {
+      if (m && !ms_mounted) ms_mount();  // (parked for the sleep: back for this track)
+      if (m && (f = MS_FS.open(m->path)) && (ms_file_open = true, f.seek(m->at))) {
         left_in_file = m->end - m->at, ms_lost = 0;
         uint32_t skip = (uint32_t)((uint64_t)left_in_file * ms_skip >> 16);
         if (m->kind == MSF_WAV) skip -= skip % (2 * m->ch);  // (a whole sample; an MP3 finds its next frame itself)
         if (skip && f.seek(m->at + skip)) left_in_file -= skip;
       }
       else {
+        if (f) f.close(), ms_file_open = false;
         m = nullptr, LOG("sd: can't open track %d\n", t);
         if (++ms_lost >= mu_n) mu_play = false, ms_stopped = true, ms_lost = 0, LOG("sd: no track opens (the card is out?) — stopped\n");
       }
@@ -348,6 +393,16 @@ static void ms_dec_loop(void *) {
       while (ms_drop && gen == ms_gen) vTaskDelay(1);  // (the fill drops the stale samples, then the new ones come)
       ms_starting = false;
       continue;
+    }
+    if (f && (!mu_play || ms_eof)) f.close(), ms_file_open = false;  // (paused or done: nothing held — ms_park can unmount)
+    if (mu_play && m && !f && !ms_eof && left_in_file) {  // (playing again, or after ms_park closed it: back to the same byte)
+      if (!ms_mounted) ms_mount();
+      f = MS_FS.open(m->path);
+      if (!f || !f.seek(m->end - left_in_file)) {
+        if (f) f.close();
+        ms_eof = true;
+      } else
+        ms_file_open = true;
     }
     if (!m || ms_eof || MS_PCM - ms_pused() < MS_ROOM) {  // nothing to play, or the ring is full enough
       vTaskDelay(pdMS_TO_TICKS(m && !ms_eof ? 8 : 20));

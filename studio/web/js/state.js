@@ -68,7 +68,8 @@ export const KINDS = {
   // Since 7 Dec 2026 on a screen of its own (Agent: pages Question and Answer, still — talkPaged); the watch draws it over
   // the home all the same. Its sizes and margins, px; -1 — talk.h's own (talkDefault)
   talk: { group: 'talk', fixed: true, name: 'Agent', sub: 'Hold a finger on the watch face: ask the agent, the answer comes (a demo)',
-    tk_qsize: 31, tk_asize: 26, tk_tsize: -1, tk_qside: -1, tk_left: -1, tk_right: -1, tk_top: -1, tk_bottom: -1, tk_edge: -1, tk_gap: -1 },
+    tk_qsize: 31, tk_asize: 26, tk_tsize: -1, tk_qside: -1, tk_left: -1, tk_right: -1, tk_top: -1, tk_bottom: -1, tk_edge: -1, tk_gap: -1,
+    tk_speak: true, tk_close: 0, tk_follow: false },
   // Vacuum (vacuum.h; web/mockups/watch206-vacuum2.html 6A and 9A, 30 Nov 2026): the 2.06's — wide, and upright since 2 Dec
   // (watch206-vacuum-tall.html layout 4; Pages only); the round boards' since 2 Dec (round-vacuum.html layout 3)
   vacuum: { group: 'section', fixed: true, name: 'Vacuum', sub: 'A robot vacuum: its status and a slider Mop · Dock · Vacuum', look: 'pages',
@@ -1023,7 +1024,8 @@ export const LOOK = ['size', 'weight', 'width', 'scale', 'spacing', 'radius', 'c
   'tempo',  // (Liquid and Focus')
   'pick', 'zoom', 'pace', 'th_road', 'th_tilt', 'th_wide',  // (the GPS map's)
   'sw', 'sh', 'ri', 'ro',  // (Timer's parts: their stretch and corners)
-  'tk_qsize', 'tk_asize', 'tk_tsize', 'tk_qside', 'tk_left', 'tk_right', 'tk_top', 'tk_bottom', 'tk_edge', 'tk_gap'];  // (the Agent's)  // (Dot flow's; speed — Dot morph's too)  // what a layer copies from its kind (Pomodoro's settings too)
+  'tk_qsize', 'tk_asize', 'tk_tsize', 'tk_qside', 'tk_left', 'tk_right', 'tk_top', 'tk_bottom', 'tk_edge', 'tk_gap',
+  'tk_speak', 'tk_close', 'tk_follow'];  // (the Agent's)  // (Dot flow's; speed — Dot morph's too)  // what a layer copies from its kind (Pomodoro's settings too)
 export const TEXTS = ['text', 'subtitle', 'icon'];  // and its text (a new layer only: "HaloWatch look" keeps it)
 // The gallery: a screen with any of these is a list, in the order of its layers (gallery.h); a tap on these opens
 export const LISTED = new Set(['title', 'card', 'devcard']);
@@ -1109,6 +1111,9 @@ export const TIME = { zone: 'Auto', h24: false };
 // on it, back to the right from the left edge (as every screen's back), and a screen opened by a tap on the home screen
 // closes that way too (lib/Halo's halo_nav_side). The firmware gets it from layers.h (MAIN_SIDE): a Load, not Live
 export const SWIPES = [['up', 'Up'], ['side', 'Left']];
+// The face swipes (project.swipes: each direction — a screen's id, "shade" — the quick settings panel, or "" — nothing).
+// A project without "swipes" keeps the old rules: the gallery up (or left with "swipe": "side"), the shade down.
+export const SWIPE_DIRS = ['up', 'down', 'left', 'right'];
 // A gallery screen's look on the rectangular watch (studio.py GAL_LOOKS — the same names, in the same order: its cards'
 // p3; none — 4, the way's own; gallery_wide.h): offered where the board's way's passport says "gallooks" — true: these,
 // Bento the default; a list: those, the first the default ("list" — the pills held tall)
@@ -1125,6 +1130,30 @@ export const swipeSide = () => (swipeOf() === 'side' ? 1 : 0);
 export const swipeWords = () => (swipeOf() === 'side' ? 'a swipe to the left' : 'a swipe up');
 export function setSwipe(v) {
   change((p) => { p.swipe = v === 'side' ? 'side' : 'up'; }, { structure: true });
+}
+// What each swipe on the face opens now: {up, down, left, right} — a screen id, 'shade' or '' (nothing)
+export const swipesOf = () => {
+  const p = state.project || {};
+  const m = mainScreen();
+  const side = p.swipe === 'side';
+  const shade = !!home()?.layers.some((l) => l.type === 'shade' && !l.hidden);
+  const d = { up: !side && m ? m.id : '', down: shade ? 'shade' : '', left: side && m ? m.id : '', right: '' };
+  const s = p.swipes && typeof p.swipes === 'object' ? p.swipes : {};
+  const out = {};
+  for (const k of SWIPE_DIRS) {
+    const v = k in s ? s[k] : d[k];
+    if (v === 'shade') out[k] = shade ? 'shade' : '';
+    else {
+      const sc = v && screenById(v);
+      out[k] = sc && sc !== home() && !sc.wf ? v : '';
+    }
+  }
+  return out;
+};
+export function setSwipeTarget(dir, v) {
+  const cur = swipesOf();
+  cur[dir] = v || '';
+  change((p) => { p.swipes = { ...cur }; }, { structure: true });
 }
 export const timeOf = () => ({ ...TIME, ...(state.project.time || {}) });
 export function setTime(values) {
@@ -1226,7 +1255,9 @@ export const talkValue = (l, key) => (l[key] ?? -1) >= 0 ? l[key] : Math.round(t
 // Its numbers to the engine (studio.py layer_numbers "talk"; talk.h TkCfg)
 export const talkNumbers = (l) => {
   const v = (key) => l[key] ?? -1;
-  return { dx: v('tk_top'), dy: v('tk_bottom'), k: v('tk_tsize'), p: v('tk_qside'), p2: v('tk_left'), p3: v('tk_right'), c: v('tk_edge') + 1, c2: v('tk_gap') + 1, c3: 0, sp: 0 };
+  const close = Math.max(0, Math.min(255, Math.round(l.tk_close ?? 0)));
+  const c3 = (l.tk_speak === false ? 1 : 0) | (l.tk_follow ? 2 : 0) | (close << 2);
+  return { dx: v('tk_top'), dy: v('tk_bottom'), k: v('tk_tsize'), p: v('tk_qside'), p2: v('tk_left'), p3: v('tk_right'), c: v('tk_edge') + 1, c2: v('tk_gap') + 1, c3, sp: 0 };
 };
 // A screen of its own for the Agent, beside the home (its layer: the one given, or a new one)
 export function newTalkScreen(layer = null, p = state.project) {
@@ -1393,7 +1424,8 @@ export function wayTo(t) {
 }
 
 // Screens one can get to: what a link opens, and the gallery
-export const linkedScreens = () => [...new Set([...links().map((k) => k.to), ...(mainScreen() ? [mainScreen()] : [])])];
+export const linkedScreens = () => [...new Set([...links().map((k) => k.to), ...(mainScreen() ? [mainScreen()] : []),
+  ...Object.values(swipesOf()).filter((v) => v && v !== 'shade').map((v) => screenById(v)).filter(Boolean)])];
 
 // A screen's list: its shown titles and cards, top to bottom (the order of its layers: gallery.h)
 export const listed = (s) => s.layers.filter((l) => LISTED.has(l.type) && !l.hidden);
