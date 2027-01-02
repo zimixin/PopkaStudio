@@ -23,7 +23,7 @@
 // the anchor to the screen's center lines and to HaloWatch's place.
 import {
   state, screens, screenById, layerById, screenOf, selected, select, change, beginGesture, emit, newLayer, links,
-  activeScreen, mainScreen, KINDS, KIND_INDEX, LISTED, listed, moveInList, listIndex, wayTo, home,
+  activeScreen, mainScreen, swipesOf, KINDS, KIND_INDEX, LISTED, listed, moveInList, listIndex, wayTo, home,
   roomFor, PAGES, PAGE_STEP, GAP, paged, span, citiesOf, isGallery, pagesOf, pageName, on, listPlace, allowedOn,
   talkPaged, timerPaged, TIMER_PAGES, stuck, mapPartSet, isDeck,
 } from './state.js';
@@ -674,10 +674,13 @@ export class Stage {
       }
       arcs.push(this.arc('link', k.layer.id, start, ring(tc, start.p)));
     }
-    const m = mainScreen(), f = screens()[0];
-    if (m) {  // the face and the gallery: a swipe up, a swipe down from the top edge back (or the project's swipes sideways)
-      const fc = [f.x + CX, f.y + CY], mc = [m.x + CX, m.y + CY];
-      arcs.push(this.arc('main', m.id, ring(fc, mc), ring(mc, fc)));
+    const f = screens()[0], fc = [f.x + CX, f.y + CY], seen = new Set();
+    for (const v of Object.values(swipesOf())) {  // the face and the screens its swipes open (one arc each)
+      const s = v && v !== 'shade' ? screenById(v) : null;
+      if (!s || s === f || seen.has(s.id)) continue;
+      seen.add(s.id);
+      const sc = [s.x + CX, s.y + CY];
+      arcs.push(this.arc('screen', s.id, ring(fc, sc), ring(sc, fc)));
     }
     const ag = screens().find(talkPaged);
     if (ag && ag !== f) {  // the Agent: a finger held on the home opens it (over the home on the watch: its own screen here)

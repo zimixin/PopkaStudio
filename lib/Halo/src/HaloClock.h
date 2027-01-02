@@ -49,6 +49,8 @@ enum : uint8_t { HCLK_HOLD_VIDEO = 1, HCLK_HOLD_RADIO = 2, HCLK_HOLD_OTA = 4, HC
 static volatile uint8_t hclk_holds;
 static volatile bool hclk_busy;  // the clock's task has Wi-Fi on now (a sync or a scan): it turns it off itself
 static volatile bool hclk_force;       // sync now (halo_clock_now): not by the schedule
+static volatile bool hclk_join_req;    // join now for a short job (halo_clock_join_now) — not the clock's schedule
+static void (*hclk_hook)();            // while joined, before Wi-Fi goes off (halo_clock_hook: the short job's send)
 static volatile int64_t hclk_due_us;   // the next scheduled sync (esp_timer, µs)
 static bool (*hclk_may)();             // may a scheduled sync turn Wi-Fi on now (halo_clock_gate; none — always)
 static uint8_t hclk_fails;             // syncs in a row without the network (the wait doubles)
@@ -129,8 +131,8 @@ static void hclk_scan() {
 #define HCLK_NTP_S (6 * 3600)
 static int64_t hclk_ntp_us = -1;  // the last time the time came (esp_timer, µs; −1 — never)
 // Подключиться и узнать время (не дольше минуты; просьба поискать сети прерывает попытку — она повторится)
-static void hclk_sync(bool forced = false) {
-  const bool ntp = forced || !halo_clock_valid() || hclk_ntp_us < 0 || esp_timer_get_time() - hclk_ntp_us > HCLK_NTP_S * 1000000ll;
+static void hclk_sync(bool forced = false, bool job_only = false) {
+  const bool ntp = !job_only && (forced || !halo_clock_valid() || hclk_ntp_us < 0 || esp_timer_get_time() - hclk_ntp_us > HCLK_NTP_S * 1000000ll);
   hclk_synced = false, hclk_busy = true;
   halo_stay_awake(true);  // пока Wi-Fi включён, плата не засыпает по-настоящему (halo_sleep): связь оборвалась бы
   LOG("clock: wifi on\n");
@@ -174,7 +176,8 @@ static void hclk_sync(bool forced = false) {
   }
   const bool ok = ntp ? hclk_synced : joined;
   if (ntp && hclk_synced) hclk_ntp_us = esp_timer_get_time();
-  if (hclk_online && !hclk_scan_req && WiFi.status() == WL_CONNECTED) hclk_online();  // (погода и т. п.)
+  if (!job_only && hclk_online && !hclk_scan_req && WiFi.status() == WL_CONNECTED) hclk_online();  // (погода и т. п.)
+  if (hclk_hook && !hclk_scan_req && WiFi.status() == WL_CONNECTED) hclk_hook();  // (a short job's send, Wi-Fi still up)
   // Попытки подключения занимают ядро 0 — выключаем сразу, как только время есть (или сети нет минуту)
   if (ntp && asked) esp_sntp_stop();
 #ifdef HALO_WIFI_KEEP
@@ -184,7 +187,7 @@ static void hclk_sync(bool forced = false) {
 #endif
   halo_stay_awake(false);
   hclk_busy = false;
-  if (ok || !hclk_scan_req) hclk_state = ok ? 1 : joined ? 3 : 2, hclk_syncs++, hclk_nonet += !joined;
+  if (!job_only && (ok || !hclk_scan_req)) hclk_state = ok ? 1 : joined ? 3 : 2, hclk_syncs++, hclk_nonet += !joined;
   LOG("clock: %s, wifi %s, %u ms, free internal %u KB\n",
       ok ? (ntp ? "time synced" : "joined (the time: not due)") : hclk_scan_req ? "stopped for a scan" : joined ? "no time" : "no network",
       hclk_holds ? "kept on (held)" : "off", (unsigned)(millis() - t0),
@@ -201,7 +204,8 @@ static void hclk_task(void *) {
     }
     const int64_t now = esp_timer_get_time();
     const bool due = now >= hclk_due_us;
-    if (!hclk_force && !(due && (!hclk_may || hclk_may()))) {
+    const bool req = hclk_join_req;
+    if (!hclk_force && !req && !(due && (!hclk_may || hclk_may()))) {
       // Wait: until due, or a word (ntp, wifi scan, the sketch's poke after a sleep — the ticks stood while it slept).
       // Due but held back (halo_clock_gate) — until a poke. Not pdMS_TO_TICKS(6 h): ms × 1000 overflows 32 bits
       const int64_t left_s = due ? 3600 : min<int64_t>((hclk_due_us - now) / 1000000 + 1, 3600);
@@ -209,12 +213,14 @@ static void hclk_task(void *) {
       continue;
     }
     const bool forced = hclk_force;
-    hclk_force = false;
+    hclk_force = false, hclk_join_req = false;
+    const bool job = req && !forced && !(due && (!hclk_may || hclk_may()));  // (a short job only: no time, no weather)
     if (!*hclk_ssid) {  // (сети нет: только поиск)
       hclk_state = 2, hclk_due_us = now + 24 * 3600 * 1000000ll;
       continue;
     }
-    hclk_sync(forced);
+    hclk_sync(forced, job);
+    if (job) continue;  // (the clock's own schedule stands)
     if (hclk_scan_req) {  // (прервана поиском — сверить сразу после него)
       hclk_due_us = 0;
       continue;
@@ -235,6 +241,12 @@ static inline void halo_clock_now() {
 static inline void halo_clock_poke() {
   if (hclk_handle) xTaskNotifyGive(hclk_handle);
 }
+// A short job over Wi-Fi now (not the time, not the weather): the clock joins, calls the hook once, turns Wi-Fi off
+static inline void halo_clock_join_now() {
+  hclk_join_req = true;
+  if (hclk_handle) xTaskNotifyGive(hclk_handle);
+}
+static inline void halo_clock_hook(void (*fn)()) { hclk_hook = fn; }
 static inline bool halo_clock_due() {
   return esp_timer_get_time() >= hclk_due_us;
 }

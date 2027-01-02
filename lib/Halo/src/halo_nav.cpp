@@ -119,6 +119,7 @@ static bool main_seen;  // главный был виден с тех пор, к
 // back (the rest of the main screen stays its own: the weather's pages, the radio's window). The screens opened on the
 // main keep their back. sheet_ax — the transition in hand runs along x (sheet_dir is 1 then: to the main — leftwards)
 static bool nav_side, sheet_ax;
+static HaloSwipeFn swipe_fn;  // (halo_nav_face_swipes: the sketch's face swipe targets)
 static float sheet_dir = 1;  // 1 — к главному вверх (к циферблату — вниз), −1 — к циферблату вверх (жест снизу)
 static HaloSpring sheet = {1, 0, 1};  // 0 — циферблат, 1 — главный
 static HaloSpring sheet_pull;  // жест на циферблат снизу: насколько тянут, px (точки страниц)
@@ -298,6 +299,9 @@ void halo_nav_face(const HaloScreen &f, float zone) {
 
 void halo_nav_side(bool side) {
   nav_side = side;
+}
+void halo_nav_face_swipes(HaloSwipeFn fn) {
+  swipe_fn = fn;
 }
 
 void halo_nav_to_face(bool f) {
@@ -527,7 +531,14 @@ static bool sheet_update(float dt) {
   if (f.drag_start && here && !sheet_drag) {
     float dir = 0;
     bool ax = false;
-    if (!f.horiz) {
+    if (!up && swipe_fn && !f.owner) {  // (the sketch's own swipes on the face; this finger is nobody else's)
+      const uint8_t sd = !f.horiz ? (f.y < f.y0 ? HALO_SW_UP : HALO_SW_DOWN) : (f.x < f.x0 ? HALO_SW_LEFT : HALO_SW_RIGHT);
+      if (swipe_fn(sd)) {
+        ax = f.horiz;
+        const bool toward = f.horiz ? f.x < f.x0 : f.y < f.y0;  // up / left follow the finger; down / right mirrored
+        dir = toward ? 1 : -1;
+      }
+    } else if (!f.horiz) {
       dir = up ? home_gesture(f) : !nav_side && f.y < f.y0 ? 1 : 0;
     } else if (nav_side) {
       ax = up ? view == V_HOME && f.x > f.x0 && f.x0 < back_zone : f.x < f.x0;

@@ -99,8 +99,13 @@ struct HaloBattery {
   uint16_t vbus_mv;  // напряжение USB (0 — USB нет)
   uint16_t vsys_mv;  // напряжение системы
   int16_t temp10;    // температура чипа питания, десятые °C
+  int16_t ma;        // ток батареи, мА (+ заряд, − разряд; BQ27220)
+  uint16_t mah;      // остаток ёмкости, мА·ч (BQ27220)
+  uint16_t fcc_mah;  // полная ёмкость сейчас, мА·ч (BQ27220)
+  uint16_t design_mah;  // проектная ёмкость, мА·ч (BQ27220)
 };
 HaloBattery halo_battery();
+HaloBattery halo_battery_refresh();  // перечитать батарею сейчас (BQ27220: внеочередной опрос)
 // Общая шина I2C (тач, AXP2101, кодек, датчик движения QMI8658 — 0x6B), 400 кГц: устройство на ней (nullptr — не
 // ответило или нет тача) и его регистры. Драйвер шины сам чередует задачи — звать можно из любой. Нужен тач (cfg.touch)
 struct i2c_master_dev_t;
@@ -160,6 +165,7 @@ void halo_wake();
 bool halo_asleep();                // «притворяется» спящей (от USB): update идёт, но скетчу лучше ничего не менять
 void halo_sleep_on_usb(bool on);   // спать по-настоящему и от USB (проверки; по умолчанию нет)
 void halo_stay_awake(bool hold);   // не засыпать по-настоящему, пока держат (Wi-Fi, звук): счётчик, true/false парами
+void halo_power_off_deep(uint32_t wake_ms = 0);  // выключиться: панель и звук погашены, глубокий сон (пробуждение по таймеру)
 uint64_t halo_sleep_us();           // сколько плата спала по-настоящему с запуска, мкс (счётчик энергии; где сна нет — 0)
 // Датчик движения QMI8658 (I2C 0x6B): «пробуждение по движению» — сам следит за акселерометром и переключает INT1
 // (GPIO21) на каждом отсчёте выше порога (128 раз в секунду). Лежащая плата при 150 мг молчит, подъём — срабатывает.
@@ -675,6 +681,12 @@ bool halo_nav_on_face();  // виден циферблат (и не едет)
 // every screen's back; the gesture from the edge (down from the top) stays too. The transitions run along x
 void halo_nav_side(bool side);
 void halo_nav_to_face(bool face);  // на циферблат / на главный экран (как команды face, face off; с главного или открытого на нём)
+// Swipes on the watch face (the sketch's own assignment, e.g. PopkaStudio's project swipes): dir — HALO_SW_*. Called
+// when a swipe starts on the face (the finger has moved 10 px); true — open the main screen (the sketch has set its
+// target before returning; the same finger pull follows, the direction sets how), false — not this gesture
+enum : uint8_t { HALO_SW_UP, HALO_SW_DOWN, HALO_SW_LEFT, HALO_SW_RIGHT };
+typedef bool (*HaloSwipeFn)(uint8_t dir);
+void halo_nav_face_swipes(HaloSwipeFn fn);  // nullptr — built-in swipes (up, or left with halo_nav_side)
 // Экран прямо поверх циферблата (нажали на его элемент — плашку погоды): переход fx из элемента с центром (x, y) и
 // размером w×h. Назад — свайп вверх от нижнего края (начат ниже H − 70): переход идёт за пальцем, отпустили на трети
 // пути или бросок вверх — закрыть, иначе обратно (и команда back). Галерея в это время не выезжает

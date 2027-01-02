@@ -507,6 +507,15 @@ export default {
   'Make my own copy': 'Сделать свою копию',
   '{0} — mine': '{0} — моя',
   'Building the new code…': 'Собираю новый код…',
+  "Interaction": "Взаимодействие",
+  "Reply": "Ответ",
+  "Text + voice": "Текст + голос",
+  "Text only": "Только текст",
+  "Auto-close": "Закрыть через",
+  "Listen after answer": "Слушать после ответа",
+  "Swipes": "Свайпы",
+  "Swipe down": "Свайп вниз",
+  "Swipe right": "Свайп вправо",
 };
 
 export const patterns = [];

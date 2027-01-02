@@ -376,7 +376,7 @@ static bool motion_new() {  // the board was lying still, and then it moved — 
   return IMU_WATCHED && !imu_live && imu_burst_us > asleep_at_us;
 }
 
-#ifdef HALO_BOARD_AMOLED206
+#if defined(HALO_BOARD_AMOLED206) || defined(HALO_BOARD_LCD185B)
 // USB put in while the board really slept (1 Dec 2026, the user: "the port is gone whenever Always On is on — needs a
 // proper fix"): the power chip's "plugged in" is not wired to the ESP32 (boards/amoled206/hardware.md), so asleep the
 // board looks every USB_LOOK_MS — one read of the power chip, a few ms (~0.005 mA on average); USB there — it stays up
@@ -387,11 +387,13 @@ static bool motion_new() {  // the board was lying still, and then it moved — 
 // pad stayed off — the board gone for good, even for a cable put in by hand (1 Dec 2026, the 2.06)
 #include <hal/usb_serial_jtag_ll.h>
 #include <driver/usb_serial_jtag.h>
+#ifdef HALO_BOARD_AMOLED206
 #define USB_LOOK_MS 3000  // (20 s, then 10, now 3: the dock as the watch is put on it; a look — one read of two bytes, ~1 ms)
 static void dr_tick(bool usb);  // (drain, below)
 static void sb_tick(bool usb);  // (sbench, below)
 static void ds_tick(bool usb);  // (dsleep, below)
 static void ds_go();
+#endif
 void hp_usb_kick() {  // as if unplugged a moment: the computer sees the board anew (usb_watch; "usbkick" by hand)
   usb_serial_jtag_pull_override_vals_t off = {}, as_reset = {};  // (all four pulls off: as if unplugged)
   as_reset.dp_pu = true;
@@ -414,7 +416,9 @@ static void usb_watch() {
   static bool told;
   if (usb_rearm) usb_rearm = false, since = 0, kicks = 0, told = false;
   const HaloBattery b = halo_battery();
+#ifdef HALO_BOARD_AMOLED206
   if (b.ok) dr_tick(b.usb), sb_tick(b.usb), ds_tick(b.usb);
+#endif
   if (!b.ok || !b.usb) return (void)(since = 0, kicks = 0, told = false);
   if (usb_serial_jtag_is_connected()) {
     if (kicks) LOG("usb: the computer answered (after %d tries)\n", kicks);
@@ -431,6 +435,7 @@ static void usb_watch() {
   LOG("usb: power, no computer yet — calling it again (%d of 3)\n", kicks);
 }
 
+#ifdef HALO_BOARD_AMOLED206
 // The current while really asleep, read off the battery (1 Dec 2026: the 2.06 asleep 98 % of a night and still ~40 mA).
 // drain S M — armed on USB; unplugged, 20 s later the run starts: every S s of real sleep the board wakes by itself for
 // ~0.3 s, takes the battery's mean voltage (pbench's VBAT, 0x34/0x35) and logs it. Three parts of M minutes: 1 — as it
@@ -548,7 +553,8 @@ void halo_motion_listen(bool on) {
   motion_listen = on;
 }
 #define NOTED_DEAF_US 30000000
-#endif
+#endif  // HALO_BOARD_AMOLED206
+#endif  // HALO_BOARD_AMOLED206 || HALO_BOARD_LCD185B
 
 // One light sleep; motion — whether INT1 may wake it. The log line is the caller's: some wake-ups are internal
 // The CPU's own power off in light sleep (29 Nov 2026, the Always On research: ~0.65 mA less by Espressif's numbers): its
@@ -1373,7 +1379,7 @@ static uint8_t sleep_real() {
 }
 
 void hp_frame_end() {
-#ifdef HALO_BOARD_AMOLED206
+#if defined(HALO_BOARD_AMOLED206) || defined(HALO_BOARD_LCD185B)
   usb_watch();  // (USB power and no word from the computer: connected again)
 #endif
   woke = 0;
@@ -1420,9 +1426,11 @@ void hp_frame_end() {
     if (!holds && (!usb || on_usb_ok) && !(usb_was && !on_usb_ok) && boot_up && !finger) {
       sleep_palm_skips = 0;
       w = sleep_real();
+#if defined(HALO_BOARD_AMOLED206) || defined(HALO_BOARD_LCD185B)
+      usb_rearm = true;
+#endif
 #ifdef HALO_BOARD_AMOLED206
       vl_note(true);
-      usb_rearm = true;
       if (!w) LOG("sleep: %.1f s, %s — up for it (asleep for the screen)\n", (esp_timer_get_time() - asleep_at_us) / 1e6f,
                   holds ? "held up (a visit)" : "USB put in");
       else
@@ -1443,6 +1451,26 @@ void hp_frame_end() {
   asleep = false, woke = w;
   if (w == HALO_WAKE_TOUCH) hu_swallow_touch();
   if (w == HALO_WAKE_BOOT) hf_swallow_boot();
+}
+
+// Off for good (a flat battery; battcal.h): the panel and the sound parked, the board's own outputs held, a deep sleep
+// that wakes by the timer (wake_ms: 0 — never) to look at the charger
+void halo_power_off_deep(uint32_t wake_ms) {
+  LOG("power: off (deep sleep%s)\n", wake_ms ? ", a timer wake-up" : "");
+  hd_set_power(false);
+#ifdef HALO_AUDIO_PARK
+  halo_audio_park();
+#endif
+  vTaskDelay(pdMS_TO_TICKS(150));
+#if defined(HALO_BOARD_LCD185B)
+  for (const gpio_num_t g : {(gpio_num_t)HALO_PIN_LCD_BL, (gpio_num_t)HALO_PIN_PA}) gpio_set_level(g, 0), gpio_hold_en(g);
+  for (const gpio_num_t g : {(gpio_num_t)HALO_PIN_LCD_RST, (gpio_num_t)HALO_PIN_TP_RST, (gpio_num_t)HALO_PIN_LCD_CS})
+    gpio_hold_en(g);
+#endif
+  gpio_deep_sleep_hold_en();
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  if (wake_ms) esp_sleep_enable_timer_wakeup((uint64_t)wake_ms * 1000ull);
+  esp_deep_sleep_start();
 }
 
 #endif  // CONFIG_IDF_TARGET_ESP32S3

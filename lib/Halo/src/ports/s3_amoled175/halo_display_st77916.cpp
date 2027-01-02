@@ -159,8 +159,12 @@ void hd_set_power(bool on) {
       const uint32_t up = millis() - slpout_ms;
       if (slpout_ms && up < 125) delay(125 - up);
       qparam(0x28, nullptr, 0);
+      delay(120);  // (ST77916: 0x10 needs 120 ms after Display Off — sent back to back it was ignored, the panel slept
+                    // with its DC/DC and oscillator on: the 1.85B drew ~12 mA asleep; 2 Jan 2027)
       qparam(0x10, nullptr, 0);
+      delay(120);
       slpin_ms = millis() | 1;
+      LOG("display: off (Sleep In)\n");
     }
     return;
   }

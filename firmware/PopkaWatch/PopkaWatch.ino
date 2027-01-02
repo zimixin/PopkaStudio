@@ -77,10 +77,14 @@ static inline bool halo_clock_valid() {  // no Wi-Fi: the time comes from the co
 #if HAS_AGENT_NET
 #include "agentnet.h"  // the Agent over Wi-Fi: the Mac's relay hears, answers and speaks (the 4B on the wall)
 #endif
+#if HAS_AGENT_CLOUD
+#include "agentcloud.h"  // the Agent in the cloud directly over Wi-Fi (the LCD 1.85B)
+#endif
 #include "wxfetch.h"  // fresh weather from Open-Meteo over Wi-Fi (only with Wi-Fi)
 #include "hello.h"    // hello: who this board is — its model, the firmware, the project (the editor asks)
 #include "ota.h"      // Load over Wi-Fi: listening while awake, the "Updating" screen (only with FN_OTA)
 #include "energy.h"   // where the battery goes: the screen's, the sleep's and Wi-Fi's time (the command energy)
+#include "battcal.h"  // the battery's calibration log (BQ27220: every 5 min on battery, over Wi-Fi if a host is given)
 #include "beacon.h"   // "I am here" over Bluetooth all the time, between the visits (System → App → Presence; the 2.06)
 #include "wxble.h"    // the weather from the station over Bluetooth (System → Weather on the watch: no Wi-Fi) — after
                       // energy.h: its battery run goes to the station
@@ -160,7 +164,7 @@ void setup() {
   halo_nav_over_down(true);  // (a screen opened by a widget on the face — Weather: back by a swipe down from the top too)
 #endif
   halo_nav_face(FACE);  // the home: the board starts on it
-#if PW_LEAN
+#if PW_LEAN || (defined(HALO_BOARD_LCD185B) && !defined(__EMSCRIPTEN__))
   heap_caps_malloc_extmem_enable(512);  // (plain mallocs from 512 bytes on — PSRAM; the core's 4096 left them all inside)
 #endif
   HaloConfig cfg;
@@ -188,6 +192,7 @@ void setup() {
   theme_build();         // the theme's table, what the watch kept of it, the command theme
 #endif
   energy_build();        // the command energy
+  battcal_build();       // the battery's calibration log (battcal) and the low-battery sleep
   steps_build();         // the chip's pedometer, today's steps from flash
   live_build();          // the command live (the editor's Live)
   hello_build();         // the command hello (the editor: is this board ours, and which project)
@@ -217,6 +222,9 @@ void setup() {
   ota_build();  // (Load over Wi-Fi: after the clock — its network)
 #if HAS_AGENT_NET
   agentnet_build();  // (the command agent; the relay's address kept in flash)
+#endif
+#if HAS_AGENT_CLOUD
+  agentcloud_build();  // (the command agent; the API key and models kept in flash)
 #endif
 #endif
   bt_begin();

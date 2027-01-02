@@ -67,8 +67,8 @@ static const char *tk_qa(int k, int i) { return TR(FL_TALK, TK_QA[k][i], TK_QA_R
 // studio's Agent screen sets the margins and the top question's size (the layer's numbers, px; -1 — these defaults):
 // p — the question's sides (Question page), p2, p3 — the answer's left and right, dx, dy — the top and the bottom,
 // k — the question at the top (Answer page). The two big sizes come with the fonts
-struct TkCfg { float qside, left, right, top, bottom, tsz, edge, gap; };
-static TkCfg tk_c = {-1, -1, -1, -1, -1, -1, -1, -1};
+struct TkCfg { float qside, left, right, top, bottom, tsz, edge, gap; bool mute, follow; uint8_t autoclose; };
+static TkCfg tk_c = {-1, -1, -1, -1, -1, -1, -1, -1, false, false, 0};
 // A round screen (21 Dec 2026, the user's pick: web/mockups/round-agent-fit.html layout 8, "the answer from the
 // middle"): every line is as wide as the circle is at its rows, a margin kept to the glass (TK_EDGE; the layer's
 // color + 1); the question — centred lines in the middle, then small at the top; the answer — in the middle of the room
@@ -101,8 +101,31 @@ static TkCfg tk_c = {-1, -1, -1, -1, -1, -1, -1, -1};
 #define TK_AWORDS 160
 #define TK_ACHARS 1400  // the answer's bytes (UTF-8: a Cyrillic letter is two)
 #define TK_QBUF 640
-#if (FN_WXBLE || HAS_AGENT_NET || HAS_AGENT_USB) && !defined(__EMSCRIPTEN__)
-#define TK_VOICE 1  // the question by voice through the phone (voice.h — included later, from wxble.h)
+#if HAS_AGENT_CLOUD
+// The session dialog on the watch (the LCD 1.85B, cloud assistant): all messages of the active session, a scroll with
+// vertical swipes, back (left to right) closes. Talk's own copy (PSRAM): the stored session comes from agentcloud.h
+#define TK_CH_MSGS 16
+#define TK_CH_BYTES 1401
+struct TkChatWord {
+  uint16_t msg, at, len;
+  float x, y, w;
+  uint8_t role;  // 0 — user, 1 — assistant
+};
+struct TkChat {
+  char text[TK_CH_MSGS][TK_CH_BYTES];
+  uint16_t len[TK_CH_MSGS];
+  uint8_t role[TK_CH_MSGS];
+  int stored_n, msg_n;
+  uint32_t sig, built_key;
+  bool built;
+  TkChatWord *w;
+  int nw, capw;
+  float content_h, max_scroll, view_top, view_bot, col_x0, col_x1, col_w;
+};
+static TkChat *tk_ch;
+#endif
+#if (FN_WXBLE || HAS_AGENT_NET || HAS_AGENT_CLOUD || HAS_AGENT_USB) && !defined(__EMSCRIPTEN__)
+#define TK_VOICE 1  // the question by voice: through the phone (voice.h), the relay (agentnet.h) or the cloud (agentcloud.h)
 static bool wxv_start();
 static bool wxv_arm();
 static void wxv_disarm();
@@ -111,6 +134,15 @@ static void wxv_letgo();
 static void wxv_stop();
 static int wxv_failed();
 static bool wxv_read(uint16_t &qseq, char *q, int &qn, bool &qdone, uint16_t &aseq, char *a, int &an, bool &adone);
+#if HAS_AGENT_CLOUD
+static bool wxv_arm_follow();
+static uint8_t wxv_follow_state();
+static bool wxv_speaking();
+static bool wxv_can_follow();
+static void wxv_set_mute(bool m);
+static bool wxv_turn_stored();
+static int wxv_hist_read(TkChat &H);
+#endif
 #else
 #define TK_VOICE 0
 #endif
@@ -136,6 +168,7 @@ struct TkRun {
   bool held, demo, auto_up;   // the finger holds; the demo dictation; let go by itself (talk hold)
   bool lifted;                // this press held a question: its release is no tap, no swipe
   bool armed;                 // this press woke the microphones and the phone at 0.12 s (voice.h wxv_arm)
+  bool follow;                // cloud follow-up listening: no finger held, the server stops on silence
   int8_t cmd;                 // a command waiting for the frame: 1 hold, 2 up, 3 tap
   const char *q, *a;          // the texts
   TkWord qw[TK_QWORDS], aw[TK_AWORDS];
@@ -172,8 +205,16 @@ struct TkRun {
   uint16_t qseq, aseq;
   float up_t;                 // let go then
   char *qb, *ab;              // the words heard, the answer (PSRAM)
+  // the session dialog (cloud): vertical scroll, fling, back swipe (left to right)
+  bool drag_scroll, drag_back, chat_mode, chat_follow;
+  float drag_y, chat_scroll, chat_scroll_v, chat_scroll_drawn;
 };
 static TkRun *tk;
+#if HAS_AGENT_CLOUD
+static void tk_chat_jump_bottom(TkRun &M);
+static void tk_chat_prepare(TkRun &M);
+static void tk_chat_tick(TkRun &M, float dt);
+#endif
 // An answer letter's blue flash lasts TK_FLASH s (then its line is drawn whole, as plain text): e^(−0.6/0.28) = TK_FL0
 #define TK_FLASH 0.6f
 #define TK_FL0 0.1173f
@@ -254,8 +295,12 @@ static void tk_part_box(int q, float x0, float y0, float x1, float y1) {
 static void tk_cfg_read() {
   if (!tk_alive()) return;
   const FaceLayer &L = tk_scr->layers[tk_layer];
-  tk_c = {L.p, L.p2, L.p3, L.dx, L.dy, L.k, L.color ? (float)L.color - 1 : -1, L.color2 ? (float)L.color2 - 1 : -1};
+  tk_c = {L.p, L.p2, L.p3, L.dx, L.dy, L.k, L.color ? (float)L.color - 1 : -1, L.color2 ? (float)L.color2 - 1 : -1,
+          (L.color3 & 1) != 0, (L.color3 & 2) != 0, (uint8_t)((L.color3 >> 2) & 255)};
   tk_parts_read();
+#if HAS_AGENT_CLOUD
+  wxv_set_mute(tk_c.mute);
+#endif
 }
 
 static inline float tk_eout(float x) { x = halo_clamp01(x); const float u = 1 - x; return 1 - u * u * u; }
@@ -379,7 +424,8 @@ static void tk_layer_build(const FaceScreen &S, int i) {
   tk = (TkRun *)heap_caps_calloc(1, sizeof(TkRun), MALLOC_CAP_SPIRAM);
   if (!tk) tk = (TkRun *)calloc(1, sizeof(TkRun));
 #endif
-  if (tk) tk->last_qa = 255, tk->veil = tk->veil_drawn = 1, tk->glow_top = tk->glow_top_was = HALO_H, tk->pose_was = -1;
+  if (tk) tk->last_qa = 255, tk->veil = tk->veil_drawn = 1, tk->glow_top = tk->glow_top_was = HALO_H, tk->pose_was = -1,
+    tk->chat_follow = true, tk->chat_scroll_drawn = -1;
 }
 
 // ---------- The talk ----------
@@ -428,6 +474,10 @@ static void tk_pose_frame(TkRun &M) {
 
 static void tk_live(TkRun &M);
 static void tk_listen(TkRun &M) {
+  M.chat_mode = false, M.chat_follow = true, M.chat_scroll_v = 0, M.drag_scroll = M.drag_back = false;
+#if HAS_AGENT_CLOUD
+  if (tk_ch) tk_ch->built = false;
+#endif
 #if TK_VOICE
   if (!M.qb) M.qb = (char *)tk_ps(TK_QBUF + 1), M.ab = (char *)tk_ps(TK_ACHARS + 1);
   if (M.qb && M.ab && wxv_start()) {
@@ -467,12 +517,20 @@ static void tk_letgo(TkRun &M) {
   LOG("talk: thinking (%d words heard)\n", M.nq);
 }
 static void tk_leave(TkRun &M) {
+  M.follow = false;
 #if TK_VOICE
   if (M.live) wxv_stop(), M.live = false, LOG("talk: left (phase %d, held %d)\n", M.ph, M.held);
 #endif
   if (M.ph == TP_FACE) return;
   M.ph = TP_LEAVE, M.held = false, M.auto_up = false;
+  M.drag_scroll = M.drag_back = false, M.chat_scroll_v = 0, M.chat_follow = true;
 }
+#if HAS_AGENT_CLOUD
+static void tk_chat_jump_bottom(TkRun &M) {
+  M.chat_follow = true, M.chat_scroll_v = 0;
+  if (tk_ch) M.chat_scroll = tk_ch->max_scroll;
+}
+#endif
 
 // The finger on the home (before Halo's navigation takes it): held still ~0.45 s — listen; while it talks, every gesture
 // is its own (a tap or a swipe — back to the face; a hold — a new question)
@@ -487,6 +545,7 @@ static void tk_input() {
         fc_calm ? "Always On" : halo_nav_over() ? "a screen over the face" : "the face moved", M.ph, M.held);
 #endif
     if (M.ph != TP_FACE) M.ph = TP_FACE, M.v = 0, M.press = 0, M.held = false, M.G = 0, M.th = 0, halo_damage_all();
+    if (M.chat_mode) M.chat_mode = false, M.drag_scroll = M.drag_back = false, M.chat_scroll_v = 0, M.chat_follow = true;
 #if TK_VOICE
     // (9 Dec 2026, the firmware's review: a hold past 0.12 s woke the microphones and the phone; the face gone before
     // 0.45 s — Always On, the cable's Charge screen — and nobody let them go: the voice's task, the codec and the
@@ -503,6 +562,30 @@ static void tk_input() {
   if (busy && (f.pressed || f.drag_start)) halo_finger_claim(&M);
   if (f.pressed && !f.owner) M.press_t = M.t;
   if (f.pressed && busy) M.press_t = M.t;
+#if HAS_AGENT_CLOUD
+  if (f.pressed) M.drag_scroll = M.drag_back = false, M.chat_scroll_v = 0;
+  if (f.drag_start && f.owner == &M) {
+    if (f.horiz && f.x > f.x0 && busy && M.ph != TP_LEAVE && !M.held) {
+      M.drag_back = true, M.drag_scroll = false;  // swipe to the right (left to right) — back to the face
+    } else if (!f.horiz && M.ph == TP_DONE && tk_ch) {
+      M.drag_back = false, M.drag_scroll = true, M.drag_y = f.y, M.chat_scroll_v = 0, M.chat_follow = false;
+    } else M.drag_back = M.drag_scroll = false;
+  }
+  if (M.drag_scroll && f.down && f.owner == &M) {
+    const float maxs = tk_ch ? tk_ch->max_scroll : 0;
+    M.chat_scroll -= f.y - M.drag_y, M.drag_y = f.y;
+    M.chat_scroll = M.chat_scroll < 0 ? 0 : M.chat_scroll > maxs ? maxs : M.chat_scroll;
+  }
+  if (M.drag_scroll && !f.down) {
+    M.drag_scroll = false, M.chat_scroll_v = -f.vy;
+    if (M.chat_scroll_v > 1800) M.chat_scroll_v = 1800;
+    if (M.chat_scroll_v < -1800) M.chat_scroll_v = -1800;
+  }
+  if (M.drag_back && !f.down) {
+    M.drag_back = false;
+    if (f.x - f.x0 > 56 || (f.x - f.x0 > 20 && f.vx > 500)) tk_leave(M);
+  }
+#endif
   // still and held: listen (from the face, or over an answer — a new question)
   const bool still = f.down && !f.dragging && (!f.owner || f.owner == &M);
   if (still && !M.held && M.ph != TP_LISTEN && M.ph != TP_THINK) {
@@ -524,10 +607,15 @@ static void tk_input() {
   if (f.pressed) M.lifted = false;
   if (M.held && !f.down && !M.auto_up) M.lifted = true, tk_letgo(M);
   const bool up = M.lifted;
-  if (!up && f.released && f.owner == &M && !M.held && (M.ph == TP_ANSWER || M.ph == TP_DONE || M.ph == TP_THINK) &&
-      M.t - M.press_t < 0.45f)
+  // A tap closes the answer; while the cloud assistant waits/answers, accidental touches do not drop the question.
+#if HAS_AGENT_CLOUD
+  // (the cloud dialog: a tap jumps to the latest message; only a back swipe or the editor's auto-close closes it)
+  if (!up && f.released && f.owner == &M && !M.held && !f.dragging && M.ph == TP_DONE && M.t - M.press_t < 0.5f)
+    tk_chat_jump_bottom(M);
+#else
+  if (!up && f.released && f.owner == &M && !M.held && M.ph == TP_DONE && M.t - M.press_t < 0.5f)
     tk_leave(M);
-  if (!up && f.released && f.owner == &M && f.dragging) tk_leave(M);
+#endif
 }
 
 #if TK_VOICE
@@ -585,6 +673,11 @@ static void tk_live(TkRun &M) {
     else if (f == 4) TK_WHY("The microphones didn't start.", "Микрофоны не включились.");
     else TK_WHY("The Mac went away before the answer.", "Mac пропал до ответа.");
   } else if (M.ph == TP_THINK && !M.adone && t - M.up_t > 32) TK_WHY("No answer from the Mac.", "Mac не ответил.");
+#elif HAS_AGENT_CLOUD  // (the LCD 1.85B: the cloud API directly — agentcloud.h)
+  if (f && M.a_total == 0 && M.ph == TP_THINK) {
+    if (f == 4) TK_WHY("The microphones didn't start.", "Микрофоны не включились.");
+    else TK_WHY("The cloud agent is unavailable.", "Облачный ассистент недоступен.");
+  } else if (M.ph == TP_THINK && !M.adone && t - M.up_t > 45) TK_WHY("No answer from the cloud.", "Облако не ответило.");
 #else
   if (f && M.a_total == 0 && M.ph == TP_THINK) {
     if (f == 1) TK_WHY("No phone came. Open the PopkaWatch app on your phone.",
@@ -621,9 +714,40 @@ static void tk_tick(float dt) {
     if (c == 1 && !fc_calm) M.held = true, M.auto_up = true, M.press_t = M.t - 0.45f, tk_listen(M);
     if (c == 2 && M.ph == TP_LISTEN) M.auto_up = false, tk_letgo(M);
     if (c == 3) tk_leave(M);
+    if (c == 4) tk_leave(M);
+#if HAS_AGENT_CLOUD
+    if (c == 5) {  // (the session dialog, as after an answer — a check from the computer)
+      M.ph = TP_DONE, M.done_t = M.t, M.v = 1, M.qm = 1, M.th = 0, M.press = 0, M.G = 0.2f, M.bump = 0;
+      M.held = M.auto_up = M.demo = false, M.follow = false, M.live = false;
+      M.chat_mode = true, M.chat_follow = true, M.chat_scroll_v = 0, M.chat_scroll_drawn = -1;
+      if (tk_ch) tk_ch->built = false;
+      if (M.qb) M.qb[0] = 0;
+      if (M.ab) M.ab[0] = 0;
+      halo_damage_all();
+    }
+#endif
   }
   tk_input();
   const float t = M.t;
+#if HAS_AGENT_CLOUD
+  tk_chat_tick(M, dt);
+  if (M.follow && M.ph == TP_LISTEN) {
+    const uint8_t fs = wxv_follow_state();
+    if (fs == 1) {  // voice activity ended the phrase
+      M.follow = false;
+      tk_letgo(M);
+      LOG("talk: follow-up captured\n");
+    } else if (fs == 2) {  // no speech: stop listening and stay on the dialog (never close by itself)
+      M.follow = false;
+      if (M.live) wxv_stop(), M.live = false;
+      M.ph = TP_DONE, M.done_t = t, M.nq = M.na = 0;
+      M.chat_mode = true, M.chat_follow = true, M.chat_scroll_v = 0, M.chat_scroll_drawn = -1;
+      if (tk_ch) tk_ch->built = false;
+      halo_damage_all();
+      LOG("talk: follow-up — silence, staying\n");
+    }
+  }
+#endif
   if (M.ph == TP_FACE && M.v <= 0 && M.press <= 0 && M.G <= 0.001f) {
     if (M.t > 3600 && !halo_finger.down) M.t = 0;  // (a float: after days awake a frame's share is too small to add — it stood still)
     return;
@@ -654,8 +778,27 @@ static void tk_tick(float dt) {
     M.crev = fminf((float)arrived, M.crev + (40 + 8 * (arrived - M.crev)) * dt);
     for (int j = was; j < (int)M.crev && j < TK_ACHARS; j++) M.ct[j] = t;
   }
-  if (M.ph == TP_ANSWER && M.na >= M.a_total && M.crev >= arrived && (!M.live || M.adone)) M.ph = TP_DONE, M.done_t = t, LOG("talk: answered\n");
+  if (M.ph == TP_ANSWER && M.na >= M.a_total && M.crev >= arrived && (!M.live || M.adone)) {
+    M.ph = TP_DONE, M.done_t = t, LOG("talk: answered\n");
+#if HAS_AGENT_CLOUD
+    M.chat_mode = true, M.chat_follow = true, M.chat_scroll_v = 0, M.chat_scroll_drawn = -1;
+    if (tk_ch) tk_ch->built = false;
+#endif
+  }
+#if HAS_AGENT_CLOUD
+  // Follow-up listening is off by default (the editor's "Listen after answer"): the next question starts only when the
+  // finger holds again. With it on, the watch listens after the answer and ends on silence, staying on the dialog.
+  if (M.ph == TP_DONE && M.live && !M.follow && t - M.done_t > 0.6f && !halo_finger.down && tk_c.follow &&
+      !wxv_speaking() && wxv_can_follow() && wxv_arm_follow()) {
+    tk_listen(M);
+    if (M.ph == TP_LISTEN && M.live) M.follow = true, M.held = false, M.auto_up = false;
+  }
+#endif
+#if HAS_AGENT_CLOUD
+  if (M.ph == TP_DONE && tk_c.autoclose > 0 && t - M.done_t > tk_c.autoclose) tk_leave(M);
+#else
   if (M.ph == TP_DONE && t - M.done_t > 16) tk_leave(M);
+#endif
   // the voice (a soft demo voice while words are said)
   float lvT = 0;
   if (M.ph == TP_LISTEN && M.live) {
@@ -671,7 +814,13 @@ static void tk_tick(float dt) {
   M.v = on ? fminf(1, M.v + dt / 0.55f) : fmaxf(0, M.v - dt / 0.6f);
   if (M.ph == TP_PRESS) M.press = halo_clamp01((t - M.press_t - 0.12f) / 0.33f);
   else M.press = fmaxf(0, M.press - dt * 4);
-  if (M.ph == TP_LEAVE && M.v <= 0) M.ph = TP_FACE, M.nq = M.na = 0;
+  if (M.ph == TP_LEAVE && M.v <= 0) {
+    M.ph = TP_FACE, M.nq = M.na = 0;
+    M.chat_mode = false, M.drag_scroll = M.drag_back = false, M.chat_scroll_v = 0, M.chat_follow = true;
+#if HAS_AGENT_CLOUD
+    if (tk_ch) tk_ch->built = false;
+#endif
+  }
   if (M.ph == TP_THINK || M.ph == TP_ANSWER || M.ph == TP_DONE) M.qm = fminf(1, M.qm + dt / 0.5f);
   else if (M.ph == TP_LISTEN) M.qm = 0;
   M.th = M.ph == TP_THINK ? fminf(1, M.th + dt / 0.4f) : fmaxf(0, M.th - dt / 0.5f);
@@ -788,6 +937,175 @@ static void tk_fit_mid(const TkWord *w, int n, float sp, float size, float lh, f
 }
 #endif
 
+#if HAS_AGENT_CLOUD
+// ---------- The session dialog (cloud, the LCD 1.85B) ----------
+static int tk_chat_geom(TkChat &H) {
+#if TK_FIT
+  const float top = HALO_H * 0.16f;  // 57.6 on the 360 × 360 round screen
+  H.view_top = top, H.view_bot = HALO_H - top;
+  const float halfw = tk_half(top + 2, H.view_bot - 2) - 10;
+  H.col_x0 = CX - halfw, H.col_x1 = CX + halfw;
+#else
+  H.view_top = TK_TTOP, H.view_bot = HALO_H - 40;
+  H.col_x0 = TK_AX, H.col_x1 = TK_AX + TK_AW_MAX;
+#endif
+  H.col_w = H.col_x1 - H.col_x0;
+  return H.col_w > 20;
+}
+static bool tk_chat_alloc_words(int need) {
+  if (!tk_ch) return false;
+  if (need <= tk_ch->capw) return true;
+  const int cap = need < 64 ? 64 : need;
+  TkChatWord *nw = (TkChatWord *)heap_caps_realloc(tk_ch->w, (size_t)cap * sizeof(TkChatWord), MALLOC_CAP_SPIRAM);
+  if (!nw) return false;
+  tk_ch->w = nw, tk_ch->capw = cap;
+  return true;
+}
+static void tk_chat_build_layout() {
+  TkChat &H = *tk_ch;
+  H.nw = 0;
+  int total = 0;
+  for (int i = 0; i < H.msg_n; i++) total += H.len[i];
+  if (!tk_chat_alloc_words(total / 2 + H.msg_n + 16)) { H.content_h = H.max_scroll = 0; return; }
+  const float ASZ = TK_ASZ, ALH = TK_ALH, uS = 0.86f, gap = 10.0f;
+  const float x0 = H.col_x0, x1 = H.col_x1, colw = x1 - x0;
+  const float spA = tk_wwidth(TK_AF, " ", 1);
+  float cur = 2.0f;
+  for (int mi = 0; mi < H.msg_n; mi++) {
+    const bool asst = H.role[mi] != 0;
+    const float s = asst ? 1.0f : uS, size = ASZ * s, lh = ALH * s, sp = spA * s;
+    const char *txt = H.text[mi];
+    const int len = H.len[mi];
+    int j = 0, ls = H.nw;
+    float lw = 0;
+    while (j < len) {
+      while (j < len && (txt[j] == ' ' || txt[j] == '\n' || txt[j] == '\r' || txt[j] == '\t')) j++;
+      if (j >= len) break;
+      const int a = j;
+      while (j < len && !(txt[j] == ' ' || txt[j] == '\n' || txt[j] == '\r' || txt[j] == '\t')) j++;
+      const int b = j;
+      int p = a;
+      while (p < b) {
+        int q = p, glyphs = 0;
+        float ww = 0;
+        while (q < b) {
+          const char *qq = txt + q;
+          const uint32_t cp = halo_utf8_next(qq);
+          const int adv = (int)(qq - (txt + q));
+          if (adv <= 0) break;
+          const HaloMask *g = halo_glyph(TK_AF, cp);
+          const float gw = (g ? g->adv : 0) * s;
+          if (glyphs > 0 && (ww + gw > colw || glyphs >= 48)) break;
+          ww += gw, glyphs++, q += adv;
+          if (q >= b) break;
+        }
+        if (q <= p) q = p + 1;
+        if (H.nw > ls && lw + sp + ww > colw) {  // the line is full: place its words, go down
+          const float yy = cur + size;
+          float x = asst ? x0 : x1 - lw;
+          for (int k = ls; k < H.nw; k++) H.w[k].x = x, H.w[k].y = yy, x += H.w[k].w + sp;
+          cur += lh, ls = H.nw, lw = 0;
+        }
+        if (H.nw >= H.capw) break;
+        TkChatWord &wd = H.w[H.nw++];
+        wd.msg = (uint16_t)mi, wd.at = (uint16_t)p, wd.len = (uint16_t)(q - p), wd.w = ww, wd.role = asst ? 1 : 0;
+        lw += (H.nw - 1 == ls ? 0 : sp) + ww;
+        p = q;
+      }
+    }
+    if (H.nw > ls) {
+      const float yy = cur + size;
+      float x = asst ? x0 : x1 - lw;
+      for (int k = ls; k < H.nw; k++) H.w[k].x = x, H.w[k].y = yy, x += H.w[k].w + sp;
+      cur += lh;
+    }
+    if (mi + 1 < H.msg_n) cur += gap;
+  }
+  H.content_h = cur + 2.0f;
+  const float vh = H.view_bot - H.view_top;
+  H.max_scroll = H.content_h > vh ? H.content_h - vh : 0;
+}
+static void tk_chat_prepare(TkRun &M) {
+  if (!tk_ch) tk_ch = (TkChat *)tk_ps(sizeof(TkChat));
+  if (!tk_ch) return;
+  TkChat &H = *tk_ch;
+  const int r = wxv_hist_read(H);
+  if (r < 0 && !H.built) return;  // (the store is busy in flash: try the next frame)
+  int n = H.stored_n;
+  uint32_t key = H.sig * 65537u;
+  if (!wxv_turn_stored() && ((M.qb && M.qb[0]) || (M.ab && M.ab[0]))) {
+    for (int k = 0; k < 2 && n < TK_CH_MSGS; k++) {
+      const char *src = k == 0 ? M.qb : M.ab;
+      if (!src) src = "";
+      int l = (int)strlen(src);
+      if (l > TK_CH_BYTES - 1) l = TK_CH_BYTES - 1;
+      memcpy(H.text[n], src, l), H.text[n][l] = 0;
+      H.len[n] = (uint16_t)l, H.role[n] = (uint8_t)k, n++;
+      key = (key ^ (uint32_t)(k + 1)) * 16777619u;
+      for (int i = 0; i < l; i++) key = (key ^ (uint8_t)src[i]) * 16777619u;
+    }
+  }
+  H.msg_n = n;
+  if (!tk_chat_geom(H)) { H.content_h = H.max_scroll = 0; }
+  key = (key ^ (uint32_t)(int32_t)(H.col_x0 * 16)) * 16777619u;
+  key = (key ^ (uint32_t)(int32_t)(H.col_w * 16)) * 16777619u;
+  key = (key ^ (uint32_t)(int32_t)(H.view_top * 16)) * 16777619u;
+  if (!H.built || key != H.built_key) {
+    tk_chat_build_layout();
+    H.built_key = key, H.built = true, M.chat_mode = true;
+    if (M.chat_follow) M.chat_scroll = H.max_scroll;
+    M.chat_scroll_drawn = -1;
+  }
+  if (M.chat_follow) M.chat_scroll = H.max_scroll;
+  if (M.chat_scroll < 0) M.chat_scroll = 0;
+  if (M.chat_scroll > H.max_scroll) M.chat_scroll = H.max_scroll;
+  if (fabsf(M.chat_scroll - M.chat_scroll_drawn) > 0.01f) M.chat_scroll_drawn = M.chat_scroll, halo_damage_all();
+}
+static void tk_chat_tick(TkRun &M, float dt) {
+  if (!tk_ch || (M.ph != TP_DONE && M.ph != TP_LEAVE)) { M.chat_scroll_v = 0; return; }
+  if (M.drag_scroll || fabsf(M.chat_scroll_v) <= 1.0f) return;
+  const float maxs = tk_ch->max_scroll;
+  M.chat_scroll += M.chat_scroll_v * dt;
+  M.chat_scroll_v *= expf(-dt / 0.22f);
+  if (M.chat_scroll <= 0) M.chat_scroll = 0, M.chat_scroll_v = 0;
+  else if (M.chat_scroll >= maxs) M.chat_scroll = maxs, M.chat_scroll_v = 0;
+  if (fabsf(M.chat_scroll_v) < 8) M.chat_scroll_v = 0;
+  if (M.chat_scroll >= maxs - 0.5f) M.chat_follow = true;
+}
+static bool tk_chat_on(const TkRun &M) { return M.chat_mode && tk_ch && tk_ch->built; }
+static void tk_chat_draw(TkRun &M, float ve, float t) {
+  (void)t;
+  if (!tk_ch || !tk_ch->built) return;
+  TkChat &H = *tk_ch;
+  const float top = H.view_top, bot = H.view_bot, scroll = M.chat_scroll, ft = 14.0f;
+  const bool qon = tkp[TKP_TOPQ].on || tkp[TKP_Q].on, aon = tkp[TKP_A].on;
+  const uint32_t qcol = tkp[TKP_TOPQ].c[0], acol = tkp[TKP_A].c[0];
+  for (int i = 0; i < H.nw; i++) {
+    const TkChatWord &w = H.w[i];
+    const bool asst = w.role != 0;
+    if (asst ? !aon : !qon) continue;
+    const float s = asst ? 1.0f : 0.86f, sz = TK_ASZ * s;
+    const float by = top + w.y - scroll;  // the baseline on screen
+    const float lt = by - sz * 0.95f, lb = by + sz * 0.3f;
+    if (lb <= top || lt >= bot) continue;
+    float a = ve;
+    if (lt < top + ft) a *= halo_clamp01((lb - top) / ft);
+    if (lb > bot - ft) a *= halo_clamp01((bot - lt) / ft);
+    if (a <= 0.004f) continue;
+    if (!halo_hits(w.x - 4, lt, w.x + w.w + 4, lb)) continue;
+    char buf[96];
+    int n = w.len;
+    const char *src = H.text[w.msg] + w.at;
+    if (n > 90) {
+      n = 90;
+      while (n > 0 && ((const unsigned char *)src)[n] >> 6 == 2) n--;
+    }
+    memcpy(buf, src, n), buf[n] = 0;
+    halo_text(TK_AF, buf, w.x, by - TK_AF.ascent * s, asst ? acol : qcol, a, 0, s);
+  }
+}
+#endif
+
 static void tk_layout(const FaceScreen &S, int i, float, const HaloView &) {
   if (!tk || !tk_here(S)) return;
   tk_cfg_read();
@@ -866,6 +1184,14 @@ static void tk_layout(const FaceScreen &S, int i, float, const HaloView &) {
     }
   }
   if (M.ph == TP_FACE && M.v <= 0) { M.us_layout = micros() - t0; return; }
+#if HAS_AGENT_CLOUD
+  if (M.chat_mode) {  // (the session dialog: the words are laid out in tk_chat_build_layout, here only the scroll)
+    if (M.ph == TP_DONE) tk_chat_prepare(M);
+    if (M.ph == TP_LEAVE && M.v > 0.002f) halo_damage_all();
+    M.us_layout = micros() - t0;
+    return;
+  }
+#endif
   // the question: big in the middle while listening (its words glide to new places), then small and grey at the top
   const float qe = tk_ease(M.qm), sB = TK_TSZ / TK_QSZ, QSZ = TK_QSZ, QLH = TK_QLH, ASZ = TK_ASZ, ALH = TK_ALH;
   bool qmove = M.qm > 0 && M.qm < 1;
@@ -1113,6 +1439,11 @@ static void tk_draw(const FaceScreen &S, int) {
   const uint32_t t2 = micros();
   tk_note(1, t1 - t0), tk_note(2, t2 - t1);
   const float ve = tk_ease(M.v), qe = tk_ease(M.qm), t = M.t;
+#if HAS_AGENT_CLOUD
+  if (M.chat_mode) {  // (the session dialog; while its first layout waits for the store — only the light)
+    if (tk_chat_on(M) && ve > 0.003f) tk_chat_draw(M, ve, t);
+  } else
+#endif
   if (ve > 0.003f) {
     // the question
     // (the question: the Question part in the middle, the Question at the top part there — its place, color and show
@@ -1200,7 +1531,8 @@ static void tk_command(const char *a) {
   if (!tk) { Serial.println("talk: no Agent layer"); return; }
   if (!strcmp(a, "hold")) tk->cmd = 1;
   else if (!strcmp(a, "up")) tk->cmd = 2;
-  else if (!strcmp(a, "tap")) tk->cmd = 3;
+  else if (!strcmp(a, "tap") || !strcmp(a, "back")) tk->cmd = 3 + (a[0] == 'b');
+  else if (!strcmp(a, "view")) tk->cmd = 5;
   else if (!strcmp(a, "stat")) {
     Serial.printf("talk: phase %d, layout %lu µs, draw (both cores, the last bands) max %lu µs\n", tk->ph,
                   (unsigned long)tk->us_layout, (unsigned long)tk->us_draw_max);
@@ -1215,5 +1547,5 @@ static void tk_command(const char *a) {
       Serial.println();
     }
     memset(tk_acc, 0, sizeof tk_acc), memset(tk_acc_frames, 0, sizeof tk_acc_frames);
-  } else Serial.println("talk hold | up | tap | stat");
+  } else Serial.println("talk hold | up | tap | back | view | stat");
 }
