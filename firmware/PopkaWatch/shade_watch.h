@@ -2220,8 +2220,24 @@ static void shade_tick(float dt, bool awake) {
     if (h && qs->it[h->item].kind == 'b' && qs->it[h->item].hold != QA_NONE) sh_held = true, sh_act(qs->it[h->item].hold, qs->it[h->item]);
     else if (!any && halo_ms() - f.t0 > 600) sh_held = true, sh_edit = true, sh_emove = -1, halo_damage_all();
   }
+  // (the project's swipe for the quick settings panel: down pulls it as before, any other direction opens it at once;
+  // a swipe the project gives to a screen leaves the finger to lib/Halo)
+  if (sh_px == 0 && !sh_drag && !sh_held && f.drag_start && !f.owner) {
+    const uint8_t sd = swipe_dir_of(f);
+    if (swipe_target(sd) == -1 && halo_finger_claim(&sh_owner)) {
+      halo_heavy();
+      if (!f.horiz && sd == HALO_SW_DOWN) {
+        sh_drag = true, sh_px0 = 0, sh_y0 = f.y, sh_tw_to = -1;
+      } else {
+        sh_held = true;
+        sh_tween(SH_TRAVEL, 260);
+      }
+      shade_anim(dt);
+      return;
+    }
+  }
   if (f.drag_start && !f.horiz && sh_slider < 0 && !sh_drag && !sh_held) {
-    const bool mine = f.owner == &sh_owner || (sh_px == 0 && f.y > f.y0 && halo_finger_claim(&sh_owner));
+    const bool mine = f.owner == &sh_owner || (sh_px == 0 && f.y > f.y0 && swipe_target(HALO_SW_DOWN) == -1 && halo_finger_claim(&sh_owner));
     if (mine) {
       if (sh_px == 0) halo_heavy();  // (the panel leaves zero: the whole screen moves from now on)
       sh_drag = true, sh_px0 = sh_px, sh_y0 = f.y, sh_tw_to = -1;

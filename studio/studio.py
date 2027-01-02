@@ -19,6 +19,7 @@ Other runs:
   studio.py --build      only build the page's engine (web/build/PopkaWatch.*)
   studio.py --port N     listen on port N instead of 8466 (--projects DIR: the projects from another folder)
 """
+import base64
 import contextlib
 import datetime
 import glob
@@ -752,8 +753,10 @@ DEFAULTS = {
     # Its screen (the studio's Agent screen, pages Question and Answer): the question's and the answer's sizes (their
     # fonts), the top question's size, the margins — px; -1 — talk.h's own (the 2.06 wide's mockup, in proportion)
     "talk": {"name": "Agent", "tk_qsize": 31, "tk_asize": 26, "tk_tsize": -1, "tk_qside": -1, "tk_left": -1, "tk_right": -1,
-             "tk_top": -1, "tk_bottom": -1, "tk_edge": -1, "tk_gap": -1},  # (a round screen: the margin to the glass, the
-    # largest gap between the question and the answer — talk.h TK_FIT)
+             "tk_top": -1, "tk_bottom": -1, "tk_edge": -1, "tk_gap": -1,
+             "tk_speak": True, "tk_close": 0, "tk_follow": False},  # (a round screen: the margin to the glass, the
+    # largest gap between the question and the answer — talk.h TK_FIT; behavior: voice + text / text only, auto-close s
+    # (0 — never), listen for the next question after the answer)
     "gpsmap": {"name": "GPS map", "zoom": "near", "pace": "normal", "look": "road",  # (gpsmap.h: Layers → Maps)
                "th_road": "standard", "th_tilt": "standard", "th_wide": "standard"},
     "mappick": {"name": "Map picker", "pick": "theme"},  # (mappick.h)
@@ -1598,7 +1601,7 @@ LIMITS = {"size": (8, 300, int), "weight": (1, 1000, int), "width": (25, 151, in
           # the Agent (talk.h): its sizes, its margins (-1 — its own)
           "tk_qsize": (16, 60, int), "tk_asize": (14, 48, int), "tk_tsize": (-1, 40, int), "tk_qside": (-1, 160, int),
           "tk_left": (-1, 160, int), "tk_right": (-1, 160, int), "tk_top": (-1, 160, int), "tk_bottom": (-1, 200, int),
-          "tk_edge": (-1, 80, int), "tk_gap": (-1, 160, int)}
+          "tk_edge": (-1, 80, int), "tk_gap": (-1, 160, int), "tk_close": (0, 255, int)}
 
 
 SPARKLES = {"off": 0, "around": 1, "screen": 2}  # what is around a pixel art picture (pixelart.h: p2)
@@ -1847,7 +1850,7 @@ def clean_layer(raw):
         layer["format"] = DEFAULTS[kind]["format"]
     if "icon" in layer and layer["icon"] not in ICONS:
         layer["icon"] = DEFAULTS[kind]["icon"]
-    for key in ("lines", "clock", "pm_sound", "pm_auto"):  # (the weather widgets' switches; Pomodoro's)
+    for key in ("lines", "clock", "pm_sound", "pm_auto", "tk_speak", "tk_follow"):  # (the weather widgets' switches; Pomodoro's; the Agent's)
         if key in layer:
             layer[key] = bool(layer[key])
     if kind == "shade" and isinstance(raw.get("items"), list):  # (the watch's own panel, as built: shade_watch.h)
@@ -2319,6 +2322,689 @@ def wifi_info():
     data, pick = wifi_read(), wifi_pick()
     return {"current": pick[0] if pick else shared_ssid(), "saved": sorted(data["nets"])}
 
+
+# ---------- The cloud Agent on the board (LCD 1.85B, agentcloud.h): settings kept on this computer only
+# (secrets/agent.json: never in a project, never in git), sent to the board over USB with the `agent` commands ----------
+AGENT_FILE = os.path.join(HERE, "secrets/agent.json")
+AGENT_DEFAULTS = {"provider": "openai", "url": "https://api.openai.com/v1", "key": "",
+                  "stt": "gpt-4o-mini-transcribe", "llm": "gpt-4o-mini", "tts": "gpt-4o-mini-tts",
+                  "voice": "nova", "fmt": "pcm"}
+AGENT_FIELDS = {  # (the firmware's limits: agentcloud.h)
+    "url": (179, "The base URL is too long (max 179)"),
+    "stt": (63, "The STT model name is too long (max 63)"),
+    "llm": (63, "The LLM model name is too long (max 63)"),
+    "tts": (63, "The TTS model name is too long (max 63)"),
+    "voice": (31, "The voice name is too long (max 31)"),
+}
+AGENT_PRESETS = [
+    {"id": "openai", "name": "OpenAI", "url": "https://api.openai.com/v1",
+     "stt": "gpt-4o-mini-transcribe", "llm": "gpt-4o-mini", "tts": "gpt-4o-mini-tts", "voice": "nova", "fmt": "pcm"},
+    {"id": "groq", "name": "Groq", "url": "https://api.groq.com/openai/v1",
+     "stt": "whisper-large-v3-turbo", "llm": "llama-3.3-70b-versatile", "tts": "playai-tts", "voice": "Fritz-PlayAI",
+     "fmt": "wav"},
+    {"id": "openrouter", "name": "OpenRouter", "url": "https://openrouter.ai/api/v1",
+     "stt": "elevenlabs/scribe-v3", "llm": "openai/gpt-4o-mini", "tts": "google/gemini-2.5-flash-tts",
+     "voice": "Kore", "fmt": "wav"},
+    {"id": "custom", "name": "Custom"},
+]
+
+
+def agent_read():
+    cfg = dict(AGENT_DEFAULTS)
+    try:
+        with open(AGENT_FILE, encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            for k in AGENT_DEFAULTS:
+                v = raw.get(k)
+                if isinstance(v, str) and (k != "fmt" or v in ("pcm", "wav")):
+                    cfg[k] = v
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def agent_write(cfg):
+    os.makedirs(os.path.dirname(AGENT_FILE), exist_ok=True)
+    tmp = AGENT_FILE + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        json.dump({k: cfg.get(k, AGENT_DEFAULTS[k]) for k in AGENT_DEFAULTS}, f, indent=1, ensure_ascii=False)
+    os.replace(tmp, AGENT_FILE)
+
+
+def agent_public(cfg):
+    """The settings for the page: the key itself is never sent back — only whether one is saved and its last 4 letters."""
+    out = {k: cfg.get(k, AGENT_DEFAULTS[k]) for k in AGENT_DEFAULTS if k != "key"}
+    key = cfg.get("key") or ""
+    out["key_set"] = bool(key)
+    out["key_tail"] = key[-4:] if key else ""
+    return out
+
+
+def agent_merge(base, data):
+    cfg = dict(base)
+    if isinstance(data.get("provider"), str) and data["provider"].strip():
+        cfg["provider"] = data["provider"].strip()[:24]
+    for k in ("url", "stt", "llm", "tts", "voice", "fmt"):
+        if k in data and isinstance(data[k], str):
+            cfg[k] = data[k].strip()
+    cfg["url"] = cfg["url"].rstrip("/")
+    if not re.match(r"^https?://[^\s/]+", cfg["url"]):
+        raise ValueError("The base URL must start with http:// or https://")
+    for k, (limit, msg) in AGENT_FIELDS.items():
+        if not cfg[k]:
+            raise ValueError(f"The {k.upper() if k in ('url', 'stt', 'llm', 'tts') else k} field is empty")
+        if len(cfg[k]) > limit:
+            raise ValueError(msg)
+        if any(ord(ch) < 32 for ch in cfg[k]):
+            raise ValueError("Control characters are not allowed")
+    if cfg["fmt"] not in ("pcm", "wav"):
+        raise ValueError("The response format must be pcm or wav")
+    if "key" in data and isinstance(data["key"], str) and data["key"].strip():
+        cfg["key"] = data["key"].strip()
+    if data.get("clear_key"):
+        cfg["key"] = ""
+    key = cfg.get("key") or ""
+    if len(key) > 180:
+        raise ValueError("The API key is too long for the board command (max 180)")
+    if any(ord(ch) < 32 or ch == " " for ch in key):
+        raise ValueError("The API key must not contain spaces or line breaks")
+    return cfg
+
+
+def agent_usb_port(port=""):
+    ports = [p["port"] for p in usb_ports() if not p.get("wifi")]
+    if port in ports:
+        return port
+    return ports[0] if ports else ""
+
+
+def agent_board_apply(cfg, port=""):
+    """Send the settings to the board over USB (the `agent` command of agentcloud.h): false + error — nothing sent / failed."""
+    port = agent_usb_port(port)
+    if not port:
+        return {"ok": False, "error": "No board on USB"}
+    with job_lock:
+        busy = job["state"] == "running"
+    if busy:
+        return {"ok": False, "error": "The board is busy"}
+    with live.pause(), board_lock:
+        try:
+            s = board_open(port)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": "The board is busy" if "busy" in str(e).lower() or "exclusive" in str(e).lower()
+                    else str(e)[:160]}
+        try:
+            s.reset_input_buffer()
+            s.write(b"agent\n")
+            probe = board_read(s, 0.8)
+            if "unknown command" in probe or "agent:" not in probe:
+                return {"ok": False, "port": port, "error": "The board's firmware has no cloud assistant — Load the project first"}
+            cmds = [("agent url " + cfg["url"], "agent: url"),
+                    ("agent stt " + cfg["stt"], "agent: stt"),
+                    ("agent llm " + cfg["llm"], "agent: llm"),
+                    ("agent tts " + cfg["tts"], "agent: tts"),
+                    ("agent voice " + cfg["voice"], "agent: voice"),
+                    ("agent fmt " + cfg["fmt"], "agent: fmt"),
+                    ("agent key " + cfg["key"] if cfg.get("key") else "agent key", "agent: key")]
+            for cmd, ack in cmds:
+                s.reset_input_buffer()
+                s.write((cmd + "\n").encode())
+                ans = board_read(s, 1.0, ack.encode())
+                if ack not in ans:
+                    return {"ok": False, "port": port, "error": "The board did not take the " + cmd.split(" ")[1] + " setting"}
+            s.reset_input_buffer()
+            s.write(b"agent\n")
+            final = board_read(s, 0.8)
+            status = next((ln.strip() for ln in final.splitlines() if ln.strip().startswith("agent:")), "")
+            return {"ok": True, "port": port, "status": status}
+        finally:
+            s.close()
+
+
+def agent_board_test(port=""):
+    """Ask the board's cloud agent a test question over USB (`agent ask`): its answer, or why it failed."""
+    port = agent_usb_port(port)
+    if not port:
+        return {"ok": False, "error": "No board on USB"}
+    with job_lock:
+        busy = job["state"] == "running"
+    if busy:
+        return {"ok": False, "error": "The board is busy"}
+    with live.pause(), board_lock:
+        try:
+            s = board_open(port)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": "The board is busy" if "busy" in str(e).lower() or "exclusive" in str(e).lower()
+                    else str(e)[:160]}
+        try:
+            s.reset_input_buffer()
+            s.write(b"agent ask What is the weather?\n")
+            buf, end = "", time.time() + 22
+            while time.time() < end:
+                buf += board_read(s, 0.3)
+                if "agent: done" in buf or "agent: error:" in buf or "unknown command" in buf:
+                    break
+            lines = [ln.strip() for ln in buf.splitlines() if ln.strip().startswith("agent:")]
+            ok = any(ln.startswith("agent: done") for ln in lines)
+            err = next((ln[len("agent: error:"):].strip() for ln in lines if ln.startswith("agent: error:")), "")
+            if "unknown command" in buf:
+                err = "The board's firmware has no cloud assistant — Load the project first"
+            return {"ok": ok, "lines": lines[-12:], **({"error": err} if err and not ok else {})}
+        finally:
+            s.close()
+
+
+# Prices shown in the assistant window when a provider is picked. OpenRouter's are live from its public catalog;
+# OpenAI's and Groq's are short estimates (prices change — the note points to the provider's pricing page).
+def _agent_serial(port, fn):
+    port = agent_usb_port(port)
+    if not port:
+        raise LookupError("No board on USB")
+    with job_lock:
+        if job["state"] == "running":
+            raise RuntimeError("The board is busy")
+    with live.pause(), board_lock:
+        try:
+            s = board_open(port)
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError("The board is busy" if "busy" in str(e).lower() or "exclusive" in str(e).lower() else str(e)[:160])
+        try:
+            return fn(s, port)
+        finally:
+            s.close()
+
+
+def _agent_send(s, cmd, until=b"agent: SEND", secs=3):
+    s.reset_input_buffer()
+    s.write((cmd + "\n").encode())
+    return board_read(s, secs, until)
+
+
+def _b64d(s):
+    try:
+        return base64.b64decode(s or "", validate=False).decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def agent_sessions_list(port=""):
+    def work(s, p):
+        txt = _agent_send(s, "agent sess list", b"agent: SEND", 3)
+        items = []
+        for ln in txt.splitlines():
+            ln = ln.strip()
+            m = re.match(r"^agent: SESS (\d+) ([01]) (\d+) ([0-9.]+) (\d+) ?(\S*)$", ln)
+            if m:
+                items.append({"id": int(m.group(1)), "active": m.group(2) == "1", "updated": int(m.group(3)),
+                              "cost": float(m.group(4)), "nmsgs": int(m.group(5)), "title": _b64d(m.group(6))})
+        if "agent: SEND" not in txt:
+            raise RuntimeError("The board did not answer")
+        items.sort(key=lambda x: (-x["updated"], -x["id"]))
+        return {"sessions": items, "port": p}
+    return _agent_serial(port, work)
+
+
+def agent_session_show(sid, port=""):
+    def work(s, p):
+        txt = _agent_send(s, f"agent sess show {int(sid)}", b"agent: SEND", 4)
+        out = None
+        msgs = []
+        for ln in txt.splitlines():
+            ln = ln.strip()
+            m = re.match(r"^agent: SMETA (\d+) ([01]) (\d+) ([0-9.]+) (\d+) ?(\S*)$", ln)
+            if m:
+                out = {"id": int(m.group(1)), "active": m.group(2) == "1", "updated": int(m.group(3)),
+                       "cost": float(m.group(4)), "nmsgs": int(m.group(5)), "title": _b64d(m.group(6)), "messages": []}
+                continue
+            m = re.match(r"^agent: SMSG ([UA]) (\d+) ([0-9.]+) (\S*)$", ln)
+            if m:
+                msgs.append({"role": "assistant" if m.group(1) == "A" else "user", "ts": int(m.group(2)),
+                             "cost": float(m.group(3)), "text": _b64d(m.group(4))})
+        if out is None:
+            raise LookupError("No such session")
+        out["messages"] = msgs
+        return out
+    return _agent_serial(port, work)
+
+
+def agent_session_action(action, sid=0, port=""):
+    def work(s, p):
+        if action == "new":
+            cmd = "agent sess new"
+        elif action == "use":
+            cmd = f"agent sess use {int(sid)}"
+        else:
+            cmd = f"agent sess del {int(sid)}"
+        txt = _agent_send(s, cmd, b"agent: SEND", 3)
+        if "agent: SEND" not in txt:
+            raise RuntimeError("The board did not answer")
+        return {"ok": True}
+    return _agent_serial(port, work)
+
+
+def agent_memory_get(port=""):
+    def work(s, p):
+        txt = _agent_send(s, "agent mem show", b"agent: SEND", 3)
+        b64 = ""
+        for ln in txt.splitlines():
+            ln = ln.strip()
+            if ln.startswith("agent: MEMB "):
+                b64 += ln[len("agent: MEMB "):].strip()
+        if "agent: SEND" not in txt:
+            raise RuntimeError("The board did not answer")
+        return {"text": _b64d(b64)}
+    return _agent_serial(port, work)
+
+
+def agent_memory_set(text, port=""):
+    raw = str(text or "").encode("utf-8")
+    if len(raw) > 1200:
+        raise ValueError("Memory is too long (max 1200 bytes)")
+    chunks = [raw[i:i + 100] for i in range(0, len(raw), 100)]
+
+    def work(s, p):
+        if "agent: SEND" not in _agent_send(s, "agent mem clear", b"agent: SEND", 2):
+            raise RuntimeError("The board did not answer")
+        for ch in chunks:
+            cmd = "agent mem add " + base64.b64encode(ch).decode()
+            if "agent: SEND" not in _agent_send(s, cmd, b"agent: SEND", 2):
+                raise RuntimeError("The board did not take the memory chunk")
+        if "agent: SEND" not in _agent_send(s, "agent mem save", b"agent: SEND", 4):
+            raise RuntimeError("The board did not save the memory")
+        return {"text": raw.decode("utf-8"), "port": p}
+    return _agent_serial(port, work)
+
+
+def _assets_sizes(folder):
+    cpp = os.path.join(folder, "src/halo_assets.cpp")
+    if not os.path.exists(cpp):
+        return {}
+    txt = open(cpp, encoding="utf-8").read()
+    sizes = {}
+    for m in re.finditer(r"(?:static\s+)?const\s+(uint8_t|uint16_t|uint32_t|int16_t|HaloMask)\s+(\w+)\[\]\s*=\s*\{(.*?)\};", txt, re.S):
+        typ, name, body = m.groups()
+        if typ == "HaloMask":
+            b = body.count("{") * 20
+        else:
+            vals = re.findall(r"0x[0-9a-fA-F]+|\b\d+\b", body)
+            b = len(vals) * {"uint8_t": 1, "uint16_t": 2, "uint32_t": 4, "int16_t": 2}[typ]
+        sizes[name] = b
+    assets = {}
+    for name, b in sizes.items():
+        m = re.match(r"^(.*)_(bits|ext|codes|glyphs|px|alpha|pal)$", name)
+        if m:
+            base = m.group(1)
+            assets[base] = assets.get(base, 0) + b
+    for m in re.finditer(r"const HaloFont (\w+) = \{", txt):  # (16 bytes each in the 32-bit firmware: the ELF's own size)
+        assets[m.group(1)] = assets.get(m.group(1), 0) + 16
+    for m in re.finditer(r"const HaloImage (\w+) = \{", txt):
+        assets[m.group(1)] = assets.get(m.group(1), 0) + 16
+    return assets
+
+
+# Layers that draw their own screen in the firmware's code, not from the layer's own font fields: the fonts and icons
+# their header uses count for the screen that holds the layer (as &font and iconsN in the layer list do).
+# Round, rectangle and wide headers are all listed: only the names this project's firmware really has count.
+APP_ASSETS = {
+    "FL_TITLE": ("gallery.h", "gallery_rect.h", "gallery_wide.h"),
+    "FL_CARD": ("gallery.h", "gallery_rect.h", "gallery_wide.h"),
+    "FL_EDGE": ("gallery.h", "gallery_rect.h", "gallery_wide.h"),
+    "FL_SCROLL": ("gallery.h", "gallery_rect.h", "gallery_wide.h"),
+    "FL_DEVCARD": ("device.h", "device_rect.h"), "FL_DEVICE": ("device.h", "device_rect.h"),
+    "FL_CHARGE": ("device.h", "device_rect.h"),
+    "FL_DISPLAY": ("settings.h", "settings_rect.h"), "FL_BATTERY": ("settings.h", "settings_rect.h"),
+    "FL_MUSIC": ("player.h", "player_rect.h"), "FL_RECORDER": ("recorder.h", "recorder_rect.h"),
+    "FL_POMODORO": ("pomodoro.h", "pomodoro_rect.h"),
+    "FL_RADIO": ("radio.h", "radio_rect.h"), "FL_RTIME": ("radio.h", "radio_rect.h"),
+    "FL_RNAME": ("radio.h", "radio_rect.h"), "FL_RSONG": ("radio.h", "radio_rect.h"),
+    "FL_RBTN": ("radio.h", "radio_rect.h"), "FL_RLINE": ("radio.h", "radio_rect.h"),
+    "FL_RRAYS": ("radio.h", "radio_rect.h"), "FL_RPLAY": ("radio.h", "radio_rect.h"),
+    "FL_RBROWSE": ("radio.h", "radio_rect.h"), "FL_RFOLDER": ("radio.h", "radio_rect.h"),
+    "FL_RVOLUME": ("radio.h", "radio_rect.h"),
+    "FL_SHADE": ("shade_watch.h", "shade_rect.h"),
+    "FL_TALK": ("talk.h",), "FL_KPART": ("talk.h",),
+    "FL_STEPS": ("stepscreen.h",), "FL_STNUM": ("stepscreen.h",), "FL_STCAP": ("stepscreen.h",),
+    "FL_STFOOT": ("stepscreen.h",), "FL_STCHART": ("stepscreen.h",),
+}
+
+
+def _project_screens_memory(project, folder):
+    lh = os.path.join(folder, "layers.h")
+    if not os.path.exists(lh):
+        return [], {}, 0
+    txt = open(lh, encoding="utf-8").read()
+    assets = _assets_sizes(folder)
+    meta = {}
+    conf = os.path.join(folder, "assets/halo.conf")
+    if os.path.exists(conf):
+        for line in open(conf, encoding="utf-8"):
+            try:
+                toks = shlex.split(line, comments=True)
+            except ValueError:
+                continue
+            if len(toks) >= 3 and toks[0] == "font":
+                meta[toks[1]] = f"{toks[2]} {toks[3]}px"
+            elif len(toks) >= 3 and toks[0] == "image":
+                meta[toks[1]] = os.path.basename(toks[2])
+            elif len(toks) >= 2 and toks[0] in ("pal", "icon", "mask"):
+                meta[toks[1]] = toks[2] if len(toks) > 2 else toks[0]
+    names = re.findall(r"\{\s*screen\d+_layers,\s*screen\d+_run,\s*\d+,\s*\"([^\"]*)\"\}", txt)
+    icons = {}
+    for m in re.finditer(r"icons(\d+)\[\d+\]\s*=\s*\{([^}]*)\}", txt):
+        icons["icons" + m.group(1)] = [x.strip().lstrip("&") for x in m.group(2).split(",") if x.strip()]
+    app_used = {}
+    for kind, files in APP_ASSETS.items():
+        have = set()
+        for fn in files:
+            p = os.path.join(folder, fn)
+            if os.path.exists(p):
+                txt_h = open(p, encoding="utf-8", errors="replace").read()
+                have |= {a for a in re.findall(r"\bgl_\w+\b", txt_h) if a in assets}
+        app_used[kind] = have
+    screens = []
+    for m in re.finditer(r"static FaceLayer screen(\d+)_layers\[\]\s*=\s*\{(.*?)\n\};", txt, re.S):
+        idx = int(m.group(1))
+        block = m.group(2)
+        used = set()
+        layers = 0
+        for ln in block.splitlines():
+            if "{" not in ln:
+                continue
+            layers += 1
+            for f in re.findall(r"&(font\w+|gl_\w+)", ln):
+                if f in assets:
+                    used.add(f)
+            for ic in re.findall(r"\b(icons\d+)\b", ln):
+                for a in icons.get(ic, []):
+                    if a in assets:
+                        used.add(a)
+        for k in set(re.findall(r"\bFL_[A-Z0-9_]+\b", block)):
+            used |= app_used.get(k, set())
+        nm = names[idx] if idx < len(names) else f"Screen {idx}"
+        total = sum(assets[a] for a in used)
+        screens.append({"name": nm, "layers": layers, "bytes": total,
+                        "assets": sorted(({"name": a, "bytes": assets[a], "file": meta.get(a, "")} for a in used), key=lambda x: -x["bytes"])})
+    screens.sort(key=lambda x: -x["bytes"])
+    return screens, assets, sum(assets.values())
+
+
+def _parse_meminfo(txt):
+    out = {}
+    m = re.search(r"meminfo: internal total (\d+) free (\d+) largest (\d+) lowest (\d+) dma (\d+)", txt)
+    if m:
+        out["internal"] = {k: int(m.group(i + 1)) for i, k in enumerate(("total_kb", "free_kb", "largest_kb", "lowest_kb", "dma_free_kb"))}
+    m = re.search(r"meminfo: psram total (\d+) free (\d+) largest (\d+)", txt)
+    if m:
+        out["psram"] = {k: int(m.group(i + 1)) for i, k in enumerate(("total_kb", "free_kb", "largest_kb"))}
+    m = re.search(r"meminfo: flash app (\d+) ffat (\d+) nvs (\d+) store (\d+)", txt)
+    if m:
+        out["flash"] = {k: int(m.group(i + 1)) for i, k in enumerate(("app_part_bytes", "ffat_bytes", "nvs_bytes", "store_bytes"))}
+    m = re.search(r"meminfo: agent sessions (\d+) msgs (\d+) text (\d+) mem (\d+) ring (\d+) spk (\d+) msg (\d+) esc (\d+) store_data (\d+)", txt)
+    if m:
+        out["agent"] = {k: int(m.group(i + 1)) for i, k in enumerate(("sessions", "msgs", "text_bytes", "mem_bytes", "ring_bytes", "spk_bytes", "msg_bytes", "esc_bytes", "store_data_bytes"))}
+    return out
+
+
+def _parse_sys(txt):
+    out = {"tasks": []}
+    m = re.search(r"memory: internal free (\d+) KB \(largest (\d+) KB, lowest ever (\d+) KB\), dma (\d+) KB, psram free (\d+) KB of (\d+)", txt)
+    if m:
+        out["internal_free_kb"], out["internal_largest_kb"], out["internal_lowest_kb"], out["dma_kb"], out["psram_free_kb"], out["psram_total_kb"] = map(int, m.groups())
+    for ln in txt.splitlines():
+        m = re.match(r"^\s{2}(.+?)\s+(\d+|any)\s+(\d+)\s+(\d+)\s+([\d.]+)\s*$", ln)
+        if m:
+            out["tasks"].append({"name": m.group(1), "core": m.group(2), "prio": int(m.group(3)),
+                                 "stack_free": int(m.group(4)), "cpu": float(m.group(5))})
+        if ln.startswith("display:"):
+            out["display"] = ln[len("display:"):].strip()
+    out["tasks"].sort(key=lambda t: t["stack_free"])
+    return out
+
+
+def device_memory(port=""):
+    def work(s, p):
+        s.reset_input_buffer()
+        s.write(b"meminfo\n")
+        mi = board_read(s, 1.4, b"meminfo: SEND")
+        s.reset_input_buffer()
+        s.write(b"sys\n")
+        sy = board_read(s, 1.2, b"temp ")
+        return {"port": p, "meminfo": _parse_meminfo(mi), "sys": _parse_sys(sy)}
+    return _agent_serial(port, work)
+
+
+def memory_report(pid="1", port=""):
+    project = read_project(pid) or {}
+    folder = SKETCH
+    screens, assets, total_assets = _project_screens_memory(project, folder)
+    # is the build folder for this project? (the same screens, and the sketch not older than the project file)
+    fresh = bool(screens) and len(screens) >= len(project.get("screens") or [])
+    pp = project_path(pid)
+    if fresh and os.path.exists(pp) and os.path.getmtime(os.path.join(folder, "layers.h")) + 0.5 < os.path.getmtime(pp):
+        fresh = False
+    dev = {}
+    err = ""
+    try:
+        dev = device_memory(port)
+    except Exception as e:  # noqa: BLE001 — the project part is still shown without a board
+        err = str(e)[:200]
+    bin_path = os.path.join(ROOT, "build", "PopkaWatch-lcd185b", "PopkaWatch.ino.bin")
+    app_bin = os.path.getsize(bin_path) if os.path.exists(bin_path) else 0
+    music_bin = os.path.getsize(os.path.join(ROOT, "firmware/music/music.bin")) if os.path.exists(os.path.join(ROOT, "firmware/music/music.bin")) else 0
+    return {"screens": screens, "assets_total": total_assets, "build_fresh": fresh,
+            "app_bin_bytes": app_bin, "music_bin_bytes": music_bin,
+            "device": dev, "device_error": err, "flash_total_bytes": 16 * 1024 * 1024}
+
+
+AGENT_PRICE_FALLBACK = {
+    "openai": {
+        "items": [
+            {"role": "stt", "model": "gpt-4o-mini-transcribe", "price": {"en": "~$0.003 / min", "ru": "~$0.003 / мин"}},
+            {"role": "llm", "model": "gpt-4o-mini", "price": {"en": "~$0.15 / 1M in · ~$0.60 / 1M out",
+                                                              "ru": "~$0.15 / 1 млн вход · ~$0.60 / 1 млн выход"}},
+            {"role": "tts", "model": "gpt-4o-mini-tts", "price": {"en": "~$0.015 / min", "ru": "~$0.015 / мин"}},
+        ],
+        "note": {"en": "Rough estimates; current prices on platform.openai.com/docs/pricing",
+                 "ru": "Ориентировочно; актуальные цены — platform.openai.com/docs/pricing"},
+    },
+    "groq": {
+        "items": [
+            {"role": "stt", "model": "whisper-large-v3-turbo", "price": {"en": "free tier", "ru": "бесплатный тариф"}},
+            {"role": "llm", "model": "llama-3.3-70b-versatile", "price": {"en": "free tier", "ru": "бесплатный тариф"}},
+            {"role": "tts", "model": "playai-tts", "price": {"en": "free tier / Groq pricing", "ru": "бесплатный тариф / по ценам Groq"}},
+        ],
+        "note": {"en": "The free tier has limits; current prices on groq.com/pricing",
+                 "ru": "У бесплатного тарифа есть лимиты; актуальные цены — groq.com/pricing"},
+    },
+    "custom": {
+        "items": [],
+        "note": {"en": "Prices depend on your API provider", "ru": "Цены зависят от вашего API-провайдера"},
+    },
+}
+
+# Model lists for the dropdowns (the prices are shown right in the option and in the prices box)
+AGENT_MODELS = {
+    "openai": {
+        "stt": [
+            {"id": "gpt-4o-mini-transcribe", "price": {"en": "~$0.003 / min", "ru": "~$0.003 / мин"}},
+            {"id": "gpt-4o-transcribe", "price": {"en": "~$0.006 / min", "ru": "~$0.006 / мин"}},
+            {"id": "whisper-1", "price": {"en": "~$0.006 / min", "ru": "~$0.006 / мин"}},
+        ],
+        "llm": [
+            {"id": "gpt-4o-mini", "price": {"en": "~$0.15 / 1M in · ~$0.60 / 1M out",
+                                            "ru": "~$0.15 / 1 млн вход · ~$0.60 / 1 млн выход"}},
+            {"id": "gpt-4.1-mini", "price": {"en": "~$0.40 / 1M in · ~$1.60 / 1M out",
+                                             "ru": "~$0.40 / 1 млн вход · ~$1.60 / 1 млн выход"}},
+            {"id": "gpt-4o", "price": {"en": "~$2.50 / 1M in · ~$10.00 / 1M out",
+                                       "ru": "~$2.50 / 1 млн вход · ~$10.00 / 1 млн выход"}},
+        ],
+        "tts": [
+            {"id": "gpt-4o-mini-tts", "price": {"en": "~$0.015 / min", "ru": "~$0.015 / мин"}},
+            {"id": "tts-1", "price": {"en": "~$0.015 / min", "ru": "~$0.015 / мин"}},
+            {"id": "tts-1-hd", "price": {"en": "~$0.030 / min", "ru": "~$0.030 / мин"}},
+        ],
+        "note": AGENT_PRICE_FALLBACK["openai"]["note"],
+    },
+    "groq": {
+        "stt": [
+            {"id": "whisper-large-v3-turbo", "price": {"en": "free tier", "ru": "бесплатный тариф"}},
+            {"id": "whisper-large-v3", "price": {"en": "free tier", "ru": "бесплатный тариф"}},
+        ],
+        "llm": [
+            {"id": "llama-3.3-70b-versatile", "price": {"en": "free tier", "ru": "бесплатный тариф"}},
+            {"id": "llama-3.1-8b-instant", "price": {"en": "free tier", "ru": "бесплатный тариф"}},
+        ],
+        "tts": [
+            {"id": "playai-tts", "price": {"en": "free tier", "ru": "бесплатный тариф"}},
+            {"id": "playai-tts-arabic", "price": {"en": "free tier", "ru": "бесплатный тариф"}},
+        ],
+        "note": AGENT_PRICE_FALLBACK["groq"]["note"],
+    },
+}
+
+OR_MODELS = {"at": 0.0, "roles": {"stt": [], "llm": [], "tts": []}}
+
+
+def agent_or_models():
+    """OpenRouter's model lists by role (chat, transcription, speech), cached 10 minutes: live ids and prices."""
+    if OR_MODELS["roles"]["llm"] and time.time() - OR_MODELS["at"] < 600:
+        return OR_MODELS["roles"]
+    roles = {"stt": [], "llm": [], "tts": []}
+
+    def fetch(url):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "PopkaStudio/2.0"})
+            with urllib.request.urlopen(req, timeout=6) as r:
+                return json.load(r).get("data", []) or []
+        except Exception:  # noqa: BLE001
+            return []
+
+    chat = fetch("https://openrouter.ai/api/v1/models")
+    roles["llm"] = [m for m in chat if isinstance(m, dict) and m.get("id") and
+                    ((m.get("architecture") or {}).get("output_modalities") or []) == ["text"]]
+    roles["stt"] = fetch("https://openrouter.ai/api/v1/models?output_modalities=transcription")
+    roles["tts"] = fetch("https://openrouter.ai/api/v1/models?output_modalities=speech")
+    if any(roles.values()):
+        OR_MODELS["roles"], OR_MODELS["at"] = roles, time.time()
+    return OR_MODELS["roles"]
+
+
+def _or_usd(x):
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return "?"
+    if v == 0:
+        return "$0"
+    if v >= 0.01:
+        return f"${v:.2f}"
+    return "$" + f"{v:.6f}".rstrip("0").rstrip(".")
+
+
+def _or_price_from_model(role, m, lang):
+    """(full price line, short price for the dropdown option) of one OpenRouter model."""
+    ru = lang == "ru"
+    pr = m.get("pricing") or {}
+    try:
+        pf, cf = float(pr.get("prompt") or 0), float(pr.get("completion") or 0)
+    except (TypeError, ValueError):
+        pf = cf = 0.0
+    if pf < 0 or cf < 0:  # (OpenRouter's -1: the price is set by the router / dynamic)
+        return ("dynamic pricing", "dynamic") if not ru else ("динамическая цена", "динам.")
+    if pf == 0 and cf == 0:
+        return ("free", "free") if not ru else ("бесплатно", "бесплатно")
+    if role == "llm":
+        full = (f"{_or_usd(pf * 1e6)} / 1M in · {_or_usd(cf * 1e6)} / 1M out" if not ru
+                else f"{_or_usd(pf * 1e6)} / 1 млн вход · {_or_usd(cf * 1e6)} / 1 млн выход")
+        short = f"{_or_usd(pf * 1e6)} / {_or_usd(cf * 1e6)} / 1M" if not ru else f"{_or_usd(pf * 1e6)} / {_or_usd(cf * 1e6)} / 1 млн"
+    elif role == "stt":
+        if pf > 0:
+            full = f"{_or_usd(pf * 3600)} / hour of audio" if not ru else f"{_or_usd(pf * 3600)} / час аудио"
+            short = f"{_or_usd(pf * 3600)} / h" if not ru else f"{_or_usd(pf * 3600)} / ч"
+        elif cf > 0:
+            full = (f"{_or_usd(pf * 1e6)} / 1M in · {_or_usd(cf * 1e6)} / 1M out" if not ru
+                    else f"{_or_usd(pf * 1e6)} / 1 млн вход · {_or_usd(cf * 1e6)} / 1 млн выход")
+            short = f"{_or_usd(pf * 1e6)} / {_or_usd(cf * 1e6)} / 1M"
+        else:
+            full = short = "$0"
+    else:
+        if cf > 0:
+            full = (f"{_or_usd(pf * 1e6)} / 1M text tokens · {_or_usd(cf * 1e6)} / 1M audio tokens" if not ru
+                    else f"{_or_usd(pf * 1e6)} / 1 млн токенов текста · {_or_usd(cf * 1e6)} / 1 млн аудио-токенов")
+            short = f"{_or_usd(pf * 1e6)} / {_or_usd(cf * 1e6)} / 1M" if not ru else f"{_or_usd(pf * 1e6)} / {_or_usd(cf * 1e6)} / 1 млн"
+        elif pf > 0:
+            full = f"{_or_usd(pf * 1000)} / 1K characters" if not ru else f"{_or_usd(pf * 1000)} / 1K символов"
+            short = f"{_or_usd(pf * 1000)} / 1K" if not ru else f"{_or_usd(pf * 1000)} / 1K"
+        else:
+            full = short = "$0"
+    return full, short
+
+
+def agent_or_price(role, mid, lang):
+    roles = agent_or_models()
+    m = next((x for x in roles.get(role, []) if x.get("id") == mid), None)
+    if not m:
+        return "—"
+    return _or_price_from_model(role, m, lang)[0]
+
+
+def agent_prices(provider, stt="", llm="", tts="", lang="en"):
+    ru = lang == "ru"
+    if provider != "openrouter":
+        fb = AGENT_PRICE_FALLBACK.get(provider, AGENT_PRICE_FALLBACK["custom"])
+        return {"items": [{"role": it["role"], "model": it["model"], "price": it["price"]["ru" if ru else "en"]} for it in fb["items"]],
+                "note": fb["note"]["ru" if ru else "en"]}
+    roles = agent_or_models()
+    items = []
+    for role, mid in (("stt", stt), ("llm", llm), ("tts", tts)):
+        mid = (mid or "").strip()
+        if not mid:
+            continue
+        items.append({"role": role, "model": mid, "price": agent_or_price(role, mid, lang)})
+    note = ("Live prices from openrouter.ai/models" if any(roles.values()) else
+            "OpenRouter catalog is offline — prices at openrouter.ai/models")
+    if ru:
+        note = ("Цены из каталога openrouter.ai/models" if any(roles.values()) else
+                "Каталог OpenRouter недоступен — цены на openrouter.ai/models")
+    return {"items": items, "note": note}
+
+
+def agent_catalog(provider, lang="en"):
+    """Dropdown lists of models with prices for the chosen provider: [{id, price, short}, ...] for stt, llm, tts."""
+    lg = "ru" if lang == "ru" else "en"
+    if provider in AGENT_MODELS:
+        d = AGENT_MODELS[provider]
+        roles = {r: [{"id": it["id"], "price": it["price"][lg], "short": it["price"][lg]} for it in d[r]]
+                 for r in ("stt", "llm", "tts")}
+        return {"roles": roles, "note": d["note"][lg]}
+    if provider == "openrouter":
+        raw = agent_or_models()
+        roles = {}
+        for r in ("stt", "llm", "tts"):
+            items = []
+            for m in raw.get(r, []):
+                mid = m.get("id")
+                if not mid:
+                    continue
+                full, short = _or_price_from_model(r, m, lang)
+                try:
+                    pk = float((m.get("pricing") or {}).get("prompt") or 0)
+                except (TypeError, ValueError):
+                    pk = 0.0
+                if pk < 0:
+                    pk = 1e9
+                items.append((pk, mid, {"id": mid, "price": full, "short": short}))
+            items.sort(key=lambda x: (x[0], x[1]))
+            roles[r] = [x[2] for x in items]
+        note = ("Live prices from openrouter.ai/models" if any(raw.values()) else
+                "OpenRouter catalog is offline — prices at openrouter.ai/models")
+        if lang == "ru":
+            note = ("Цены из каталога openrouter.ai/models" if any(raw.values()) else
+                    "Каталог OpenRouter недоступен — цены на openrouter.ai/models")
+        return {"roles": roles, "note": note}
+    return {"roles": {"stt": [], "llm": [], "tts": []},
+            "note": "Prices depend on your API provider" if lang != "ru" else "Цены зависят от вашего API-провайдера"}
 
 # ---------- The board over USB: a command and its answer (the port opened without resetting the board) ----------
 board_lock = threading.Lock()
@@ -2895,6 +3581,37 @@ def main_side(project):
     return project.get("swipe") == "side"
 
 
+SWIPE_DIRS = ("up", "down", "left", "right")
+
+
+def swipe_values(project, screens):
+    """What each swipe on the watch face opens (face.h SWIPE_*): a screen index, -1 — the quick settings panel, 0 — nothing.
+    A project with "swipes" ({up, down, left, right}: a screen id, "shade" or "") uses them (missing keys — the old
+    defaults); a project without it keeps the old rules: the gallery up (or left with "swipe": "side"), the shade down."""
+    ids = [scr["id"] for scr in screens]
+    home = screens[0] if screens else {"layers": []}
+    side = main_side(project)
+    main = main_index(project, screens)
+    shade = any(l.get("type") == "shade" and not l.get("hidden") for l in home.get("layers", []))
+    out = {"up": main if not side and main > 0 else 0,
+           "down": -1 if shade else 0,
+           "left": main if side and main > 0 else 0,
+           "right": 0}
+    sw = project.get("swipes")
+    if isinstance(sw, dict):
+        for k in SWIPE_DIRS:
+            if k not in sw:
+                continue
+            v = sw[k]
+            if v == "shade":
+                out[k] = -1 if shade else 0
+            elif isinstance(v, str) and v in ids[1:]:
+                out[k] = ids.index(v)
+            else:
+                out[k] = 0
+    return out
+
+
 def c_string(text):
     """A C string literal of a UTF-8 text (bytes past ASCII as octal escapes: a hex one would eat the next letter)."""
     out = ""
@@ -3305,10 +4022,13 @@ def layer_numbers(layer):
         return {"dx": layer["dx"], "dy": layer["dy"], "k": layer.get("scale", 1), "c": color("color"), "c2": color("color2"),
                 "sp": 0, "p": tpart_numbers(layer)[2], "c3": color("color3"), "p2": p2, "p3": p3}
     if kind == "talk":  # (talk.h TkCfg: the question's sides in p, the answer's left and right in p2, p3, the top and the
-        # bottom in dx, dy, the top question's size in k; -1 — its own)
+        # bottom in dx, dy, the top question's size in k; -1 — its own; color3 — behavior bits: 1 text only, 2 auto-listen,
+        # 4 × auto-close seconds)
         g = lambda key: layer.get(key, -1)
+        c3 = (0 if layer.get("tk_speak", True) else 1) | (2 if layer.get("tk_follow", False) else 0) \
+             | (max(0, min(255, int(layer.get("tk_close", 0) or 0))) << 2)
         return {"dx": g("tk_top"), "dy": g("tk_bottom"), "k": g("tk_tsize"), "c": g("tk_edge") + 1, "c2": g("tk_gap") + 1, "sp": 0,
-                "p": g("tk_qside"), "c3": 0, "p2": g("tk_left"), "p3": g("tk_right")}
+                "p": g("tk_qside"), "c3": c3, "p2": g("tk_left"), "p3": g("tk_right")}
     if kind == "morph":  # (the palette in p, life in the spacing, the speed in color3)
         return {"dx": layer["dx"], "dy": layer["dy"], "k": layer.get("scale", 1), "c": color("color"), "c2": color("color2"),
                 "sp": layer["life"], "p": MORPH_PALS.index(layer["palette"]), "c3": layer["speed"], "p2": p2, "p3": p3}
@@ -3349,10 +4069,11 @@ def live_key(layer, home, rect=False):
 
 def live_shape(project, screens):
     """What only a Load brings for the whole watch: the screens and their order, the gallery, the Functions, the clock,
-    the cities — 8 hex digits (LIVE_SHAPE)."""
+    the cities, the face swipes — 8 hex digits (LIVE_SHAPE)."""
     side = [1] if main_side(project) else []  # (only when sideways: a project without it keeps the number it had)
+    sw = swipe_values(project, screens)
     return live_hash([[scr["id"] for scr in screens], main_index(project, screens), clean_functions(project),
-                      clean_time(project), clean_weather(project)] + side, 8)
+                      clean_time(project), clean_weather(project), [sw[d] for d in SWIPE_DIRS]] + side, 8)
 
 
 # ---------- The board sketch from a project ----------
@@ -3408,12 +4129,13 @@ def write_sketch(project, folder, meta=None):
     deck = face_deck(screens, is_rect(project.get("board"), orientation_of(project)))  # (Watch faces: its list)
     index = {scr["id"]: i for i, scr in enumerate(screens)}
     main = main_index(project, screens)
+    swipes = swipe_values(project, screens)
     os.makedirs(os.path.join(folder, "assets"), exist_ok=True)
     if os.path.abspath(folder) != os.path.abspath(FIRMWARE):
-        for name in ("PopkaWatch.ino", "lang.h", "face.h", "weather.h", "wxble.h", "voice.h", "agentnet.h", "beacon.h", "station.h", "station_proto.h", "wxscreen.h", "gallery.h", "wxscreen_rect.h", "gallery_rect.h", "player_rect.h", "recorder_rect.h", "settings_rect.h", "device_rect.h", "game_dots_rect.h", "power.h", "steps.h", "stars.h",
+        for name in ("PopkaWatch.ino", "lang.h", "face.h", "weather.h", "wxble.h", "voice.h", "agentnet.h", "agentcloud.h", "agentstore.h", "beacon.h", "station.h", "station_proto.h", "wxscreen.h", "gallery.h", "wxscreen_rect.h", "gallery_rect.h", "player_rect.h", "recorder_rect.h", "settings_rect.h", "device_rect.h", "game_dots_rect.h", "power.h", "steps.h", "stars.h",
                      "pixelart.h", "parrot.h", "bt.h", "bridge.h", "wxfetch.h", "settings.h", "stepscreen.h", "widgets.h", "widgets_rect.h", "wxwidgets.h",
                      "music.h", "music_sd.h", "player.h", "pomodoro.h", "pomodoro_rect.h", "timer.h", "apphead.h", "phone.h", "wlink.h", "aodset.h", "theme.h", "themeset.h", "updset.h", "vacuum.h", "vacuum_px.h", "sound.h", "volume.h", "recorder.h", "radio.h", "radio_net.h", "radio_rect.h", "video.h", "video_hw.h", "video_net.h", "snake.h", "games.h", "game_dots.h",
-                     "game_space.h", "game_iso.h", "live.h", "device.h", "hello.h", "ota.h", "energy.h", "boots.h", "gallery_wide.h", "gallery_value.h", "wifiscan.h", "shade_rect.h", "shade_watch.h",
+                     "game_space.h", "game_iso.h", "live.h", "device.h", "hello.h", "ota.h", "energy.h", "battcal.h", "boots.h", "gallery_wide.h", "gallery_value.h", "wifiscan.h", "shade_rect.h", "shade_watch.h",
                      "sclock.h", "agent.h", "morph.h", "flow.h", "pixelfonts.h", "shift.h", "presence.h", *GPSMAP_FILES, "receiver.h", "wface.h", "wfglyph.h", "wfglyph_data.h", "facepick.h", "talk.h", "updmode.h", "piece.h"):
             shutil.copy(os.path.join(FIRMWARE, name), os.path.join(folder, name))
     fonts, icons = {}, {}  # spec -> name, (set, scale) -> name
@@ -3488,7 +4210,12 @@ def write_sketch(project, folder, meta=None):
                          else COMPACT_APP_FONTS[key] if small and key in COMPACT_APP_FONTS else fit(lines))
     else:  # (the round board's own: only with their layer; not in the template — the page's engine builds them itself)
         for kind, lines in ROUND_APP_FONTS.items():
-            if kind != "talk" and any(layer["type"] == kind or (kind == "radio" and (layer["type"] in RADIO_PARTS or layer["type"] in dict(RADIO_SCREENS))) for layer in all_layers):
+            if kind == "talk":  # (the Agent on a round board: its fonts at the layer's sizes)
+                talk = next((layer for layer in all_layers if layer["type"] == "talk"), None)
+                if talk:
+                    conf += talk_fonts(talk.get("tk_qsize", 31), talk.get("tk_asize", 26))
+                continue
+            if any(layer["type"] == kind or (kind == "radio" and (layer["type"] in RADIO_PARTS or layer["type"] in dict(RADIO_SCREENS))) for layer in all_layers):
                 conf += lines
     for kinds, lines in SETTINGS_FONTS.items():
         kinds = kinds if isinstance(kinds, tuple) else (kinds,)
@@ -3519,7 +4246,10 @@ def write_sketch(project, folder, meta=None):
          "// moved from HaloWatch's place (dx, dy), the size k, colors, letter spacing, font, icons, a tap opens",
          "// screen (-1 — no link) with the transition, the radius of the clock along the top edge; the gallery's text.",
          "#pragma once", "", f"#define SCREEN_N {len(screens)}",
-         f"#define MAIN_SCREEN {main} // the gallery: a swipe up on the face (-1 — none)"]
+         f"#define MAIN_SCREEN {main} // the main screen (the gallery; -1 — none)",
+         "// Swipes on the watch face: target screen index (0 — nothing, -1 — the quick settings panel)",
+         f"#define SWIPE_UP {swipes['up']}", f"#define SWIPE_DOWN {swipes['down']}",
+         f"#define SWIPE_LEFT {swipes['left']}", f"#define SWIPE_RIGHT {swipes['right']}"]
     if main_side(project):  # (only then: a project without it builds the same sketch)
         h.append("#define MAIN_SIDE 1 // the swipes sideways: the gallery to the left, back from the left edge")
     fn = clean_functions(project)
@@ -4643,6 +5373,29 @@ boards = BoardWatch()
 
 
 # ---------- Who is on Wi-Fi (Load over Wi-Fi, ota.h): our watches answer "POPKA?" on UDP 3233 while awake ----------
+WIFI_WATCH_FILE = os.path.join(HERE, "secrets/wifi_watch.json")  # MAC -> the address it answered from last
+
+
+def wifi_watch_ips():
+    try:
+        with open(WIFI_WATCH_FILE, encoding="utf-8") as f:
+            return {str(k).upper(): str(v) for k, v in dict(json.load(f)).items() if v}
+    except (OSError, ValueError):
+        return {}
+
+
+def wifi_watch_save(mac, ip):
+    data = wifi_watch_ips()
+    if data.get(mac.upper()) == ip:
+        return
+    data[mac.upper()] = ip
+    os.makedirs(os.path.dirname(WIFI_WATCH_FILE), exist_ok=True)
+    tmp = WIFI_WATCH_FILE + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, WIFI_WATCH_FILE)
+
+
 class WifiWatch:
     """While the page looks (/api/boards) or a Load waits, "POPKA?" goes to the network every 2 s (broadcast); each
     awake watch that listens (ota.h) answers with its hello line and " ota=1 mac=…". A watch is listed by its MAC (its
@@ -4657,9 +5410,9 @@ class WifiWatch:
 
     @staticmethod
     def targets(known):
-        """Where "POPKA?" goes: the broadcast, this Mac's /24 (macOS sends 255.255.255.255 on one interface only) and
-        the watches' last addresses."""
-        out = {"255.255.255.255", *known}
+        """Where "POPKA?" goes: the broadcast, this Mac's /24 (macOS sends 255.255.255.255 on one interface only), the
+        watches' last addresses and the last addresses kept on disk (some access points do not pass broadcasts)."""
+        out = {"255.255.255.255", *known, *wifi_watch_ips().values()}
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
                 probe.connect(("10.255.255.255", 1))  # (no packet: only which interface and address the Mac would use)
@@ -4695,6 +5448,8 @@ class WifiWatch:
                 if check and mac and kv.get("ota") == "1":
                     with self.lock:  # (mode=update: the updater — docs/updater.md; watch: what its app0 is)
                         self.seen[mac] = {"ip": ip, "at": time.time(), "check": check, "mode": kv.get("mode", ""), "watch": kv.get("watch", "")}
+                    with contextlib.suppress(OSError):
+                        wifi_watch_save(mac, ip)  # (remember the address: broadcasts are not always let through)
             except Exception:  # noqa: BLE001 — never let it die (no network for a moment)
                 time.sleep(1)
 
@@ -5471,6 +6226,12 @@ def flash_steps(project, port, meta=None):
         job_set(step="Preparing the firmware", progress=2)
         if wrong := broken_pieces(project):  # (development/: said before a minute of compiling, not left out in silence)
             raise RuntimeError(wrong)
+        # The cloud assistant on the LCD 1.85B needs the board's Wi-Fi network in the build: a Load without one
+        # would replace a working watch with a firmware that cannot join any network ("wifi not configured").
+        if (project.get("board") == "lcd185b" and not wifi_pick()
+                and any(layer.get("type") == "talk" for scr in project.get("screens") or []
+                        for layer in scr.get("layers") or [])):
+            raise RuntimeError("Wi-Fi is not picked in PopkaStudio: System → Wi-Fi → pick the network (the cloud assistant needs it), then Load again")
         job_log(write_sketch(project, SKETCH, meta or {}).strip())
         job_set(step="Compiling", progress=8)
         board = project.get("board") or "amoled175"
@@ -6175,6 +6936,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(500, {"error": str(e)})
         if url.path == "/api/wifi":
             return self.send(200, wifi_info())
+        if url.path == "/api/agent":  # the cloud assistant's settings (no key: only whether one is saved, its last 4)
+            return self.send(200, {"config": agent_public(agent_read()), "presets": AGENT_PRESETS})
+        if url.path == "/api/agent/prices":  # the prices of the picked provider's models (live for OpenRouter)
+            return self.send(200, agent_prices((q.get("provider") or ["openai"])[0], (q.get("stt") or [""])[0],
+                                               (q.get("llm") or [""])[0], (q.get("tts") or [""])[0],
+                                               (q.get("lang") or ["en"])[0]))
+        if url.path == "/api/agent/catalog":  # model dropdowns with prices for the picked provider
+            return self.send(200, agent_catalog((q.get("provider") or ["openai"])[0], (q.get("lang") or ["en"])[0]))
+        if url.path == "/api/memory":  # live board memory + project screens/assets breakdown
+            return self.send(200, memory_report(pid, (q.get("port") or [""])[0]))
+        if url.path == "/api/agent/sessions":
+            try:
+                return self.send(200, agent_sessions_list((q.get("port") or [""])[0]))
+            except LookupError as e:
+                return self.send(409, {"error": str(e)})
+            except RuntimeError as e:
+                return self.send(500, {"error": str(e)})
+        if url.path == "/api/agent/session":
+            try:
+                return self.send(200, agent_session_show(int((q.get("id") or ["0"])[0]), (q.get("port") or [""])[0]))
+            except (LookupError, ValueError) as e:
+                return self.send(404, {"error": str(e)})
+            except RuntimeError as e:
+                return self.send(500, {"error": str(e)})
+        if url.path == "/api/agent/memory":
+            try:
+                return self.send(200, agent_memory_get((q.get("port") or [""])[0]))
+            except LookupError as e:
+                return self.send(409, {"error": str(e)})
+            except RuntimeError as e:
+                return self.send(500, {"error": str(e)})
         if url.path == "/api/geo":  # ?q= a city or a US ZIP
             try:
                 return self.send(200, {"results": geo_search(q.get("q", [""])[0])})
@@ -6425,6 +7217,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.send(200, {"data": weather_for(wx["cities"], wx["units"])})
                 except Exception as e:  # noqa: BLE001
                     return self.send(502, {"error": "No internet", "detail": str(e)[:200]})
+            if url.path == "/api/agent/sessions":  # new / use / delete a session on the board
+                try:
+                    agent_session_action(str(data.get("action") or ""), int(data.get("id") or 0), str(data.get("port") or ""))
+                    return self.send(200, {"ok": True, "sessions": agent_sessions_list(str(data.get("port") or ""))["sessions"]})
+                except LookupError as e:
+                    return self.send(409, {"error": str(e)})
+                except (RuntimeError, ValueError) as e:
+                    return self.send(500, {"error": str(e)})
+            if url.path == "/api/agent/memory":  # replace the long-term memory on the board
+                try:
+                    res = agent_memory_set(data.get("text") or "", str(data.get("port") or ""))
+                    return self.send(200, res)
+                except ValueError as e:
+                    return self.send(400, {"error": str(e)})
+                except LookupError as e:
+                    return self.send(409, {"error": str(e)})
+                except RuntimeError as e:
+                    return self.send(500, {"error": str(e)})
+            if url.path == "/api/agent":  # save the cloud assistant's settings; apply to the board over USB; test it
+                try:
+                    cfg = agent_merge(agent_read(), data)
+                except ValueError as e:
+                    return self.send(400, {"error": str(e)})
+                agent_write(cfg)
+                out = {"config": agent_public(cfg), "presets": AGENT_PRESETS, "saved": True}
+                port = str(data.get("port") or "")
+                if data.get("apply", True) or data.get("test"):
+                    out["applied"] = agent_board_apply(cfg, port)
+                if data.get("test") and out.get("applied", {}).get("ok"):
+                    out["test"] = agent_board_test(port)
+                return self.send(200, out)
             if url.path == "/api/wifi":  # {"scan": true} — ask the board; {"ssid", "password"} — the board's network
                 if data.get("scan"):
                     with job_lock:

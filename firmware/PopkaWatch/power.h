@@ -195,6 +195,13 @@ static bool pw_wakes(uint8_t w) {
 static void pw_sleep(uint32_t ms = 0) {
   const uint32_t want = settings_wake_ms();
   if (!ms && pw_mode == PW_DARK) ms = wxb_dark_ms();  // (dark: the phone's visits go on only with "also while dark" — wxble.h)
+  const uint32_t bc = battcal_due_ms();  // (battcal.h: the battery's calibration log, on battery)
+  if (bc && (!ms || bc < ms)) ms = bc;
+  if (pw_mode == PW_DARK && !halo_battery().usb && (!ms || ms > 300000u))
+    ms = 300000u;  // (dark: look at the cell every 5 min — the low-battery sleep and the next wake's percent)
+#if defined(HALO_BOARD_LCD185B)
+  if (pw_mode == PW_DARK) ms_park();  // (the microSD off before a real sleep: ~11 mA while mounted; music_sd.h)
+#endif
   halo_sleep(want && (!ms || want < ms) ? want : ms);
 }
 
@@ -453,6 +460,31 @@ static void power_tick(float dt) {
       else if (pw_mode == PW_ACTIVE) pw_active_us = now;
     }
     was = d;
+  }
+#endif
+  if (!pw_aod_on && pw_mode == PW_ACTIVE && pw_amb.x == 0 && !pw_locked && pw_idle_s &&
+      now - pw_active_us > (int64_t)pw_idle_s * 1000000ll)
+    pw_fade(false);  // (Always On off: the screen goes dark by itself after the idle time — on battery and on the charger)
+  if (battcal_due()) battcal_tick(pw_mode == PW_DARK || halo_battery().usb);  // (a sample now; it may send it over Wi-Fi)
+#if defined(HALO_BOARD_LCD185B)
+  // A flat cell: the gauge's 0 % is not what stops the board — the voltage is. 15 s at <= 3.45 V (on battery), or 3.30 V
+  // at once: the log kept, deep sleep until a charger (battcal.h); the battery stays above its protection cut-off
+  {
+    static int64_t low_since, low_at;
+    if (now - low_at >= 5000000ll) {  // (a fresh gauge read, not every frame: 5 s)
+      low_at = now;
+      const HaloBattery lb = halo_battery_refresh();
+      if (lb.ok && lb.present && !lb.usb && !lb.charging && lb.mv) {
+        if (lb.mv <= 3450) {
+          if (!low_since) low_since = now;
+          if (lb.mv <= 3300 || now - low_since > 15000000ll) battcal_power_off(lb.mv);
+        } else {
+          low_since = 0;
+        }
+      } else {
+        low_since = 0;
+      }
+    }
   }
 #endif
   switch (pw_mode) {

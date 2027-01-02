@@ -173,14 +173,6 @@
 #define HALO_TOUCH_ADDR 0x15
 #define HALO_RTC_PCF85063 1
 #define HALO_BATTERY_BQ27220 1  // the battery gauge (I2C 0x55), not a PMIC
-#define HALO_SD_MMC 1           // four-bit SDMMC slot
-#define HALO_SD_CLK 15
-#define HALO_SD_CMD 14
-#define HALO_SD_D0 16
-#define HALO_SD_D1 17
-#define HALO_SD_D2 12
-#define HALO_SD_D3 13
-#define HALO_SD_CS -1           // (SD_MMC: no chip-select pin)
 #else
 #define HALO_PIN_SD0 4
 #define HALO_PIN_SD1 5
@@ -318,7 +310,7 @@ void halo_audio_keep(bool keep);  // the audio bus kept up when idle
 void halo_audio_park();           // the audio bus off now (when nothing plays)
 int halo_audio_state();           // 0 — never started, 1 — on, 2 — off (halo_audio.cpp)
 #endif
-#ifdef HALO_BATTERY_ADC
+#if defined(HALO_BATTERY_ADC) || defined(HALO_BATTERY_BQ27220)
 bool ht_usb_now();  // the battery and the charger's pin read anew: on USB now (halo_touch.cpp; halo_power.cpp asks on waking)
 #endif
 

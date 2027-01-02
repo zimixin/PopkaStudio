@@ -104,8 +104,8 @@ static void wx_poll() {
 
 #if FN_WIFI
 static void wx_begin() {
-  // (every 15 minutes — in Always On too: power.h pw_clock_may; 29 Nov 2026; the station — every 10: it is on USB power)
-  halo_clock_online(wx_fetch, HAS_STATION ? 10 * 60 : 15 * 60);
+  // (every 30 minutes — the forecast updates hourly; in Always On too: power.h pw_clock_may; the station — every 10: it is on USB power)
+  halo_clock_online(wx_fetch, HAS_STATION ? 10 * 60 : 30 * 60);
 }
 #else
 static inline void wx_begin() {}

@@ -15,6 +15,7 @@ import panels, { patterns as panelsP } from './i18n/ru-panels.js';
 import catalog, { patterns as catalogP } from './i18n/ru-state.js';
 import data, { patterns as dataP } from './i18n/ru-data.js';
 import made, { patterns as madeP } from './i18n/ru-pieces.js';
+import agent, { patterns as agentP } from './i18n/ru-agent.js';
 
 const KEY = 'popka.lang';
 export const LANG = (() => { try { return localStorage.getItem(KEY) === 'ru' ? 'ru' : 'en'; } catch { return 'en'; } })();
@@ -23,8 +24,8 @@ export const RU = LANG === 'ru';
 const DICT = new Map();
 const PATTERNS = [];
 if (RU) {
-  for (const d of [data, made, catalog, panels, ui]) for (const k in d) DICT.set(k, d[k]);  // (later ones win)
-  for (const p of [uiP, panelsP, catalogP, dataP, madeP]) if (p) PATTERNS.push(...p);
+  for (const d of [data, made, catalog, panels, ui, agent]) for (const k in d) DICT.set(k, d[k]);  // (later ones win)
+  for (const p of [uiP, panelsP, catalogP, dataP, madeP, agentP]) if (p) PATTERNS.push(...p);
 }
 
 // Words that come while the page lives (a piece's own Russian name: pieces.js) — none of the dictionaries' is changed

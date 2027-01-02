@@ -256,9 +256,27 @@ static bool bq_word(uint8_t reg, uint16_t *v) {
   *v = (uint16_t)(r[0] | (uint16_t)r[1] << 8);
   return true;
 }
+// The 500 mAh cell at rest, every 5 %: 0 % — the cutoff 3.45 V, 100 % — 4.12 V (where it rests after the charger; the
+// full 4.19 V is seen only on the charger's lift). The gauge's own StateOfCharge lied on the first long run — 99 % for
+// 35 h, then 23 → 0 % in 15 min while the cell still ran at 3.64 V — so on battery the number here is the voltage's, a
+// point a minute downward (a sleep's gap counts at once); on the charger the gauge's count is followed (it climbs
+// sanely, 2 points a minute).
+static const uint16_t bq_curve[21] = {3450, 3565, 3620, 3650, 3680, 3705, 3725, 3745, 3765, 3785, 3805,
+                                      3825, 3850, 3875, 3900, 3930, 3965, 4000, 4040, 4080, 4120};
+static int bq_of_mv(uint16_t mv) {  // tenths of a percent
+  if (mv <= bq_curve[0]) return 0;
+  for (int i = 1; i < 21; i++)
+    if (mv < bq_curve[i]) return 5 * (i - 1) * 10 + 50 * (mv - bq_curve[i - 1]) / (bq_curve[i] - bq_curve[i - 1]);
+  return 1000;
+}
+static int16_t bq_shown = -1;  // tenths, as the 2.06's bp_shown
+static uint32_t bq_at;
+static bool bq_was_charging;
+
 static void battery_poll() {
   if (!bq || (batt.ok && millis() - batt_at < 2000)) return;
-  batt_at = millis();
+  const uint32_t now = millis();
+  batt_at = now;
   uint16_t bs = 0, ops = 0;
   if (!bq_word(0x0A, &bs) || !bq_word(0x3A, &ops)) return;  // a failed read is no news
   const bool present = (bs & (1u << 3)) != 0;
@@ -267,13 +285,32 @@ static void battery_poll() {
   b.ok = true, b.present = present, b.percent = -1;
   b.usb = usb_serial_jtag_is_connected();
   if (present && initialized) {
-    uint16_t mv = 0, cur = 0, soc = 0;
+    uint16_t mv = 0, cur = 0, soc = 0, rc = 0, fcc = 0, dc = 0;
     if (!bq_word(0x08, &mv) || !bq_word(0x0C, &cur) || !bq_word(0x2C, &soc)) return;
+    bq_word(0x10, &rc), bq_word(0x12, &fcc), bq_word(0x3C, &dc);
     b.mv = mv, b.percent = (int8_t)constrain((int)soc, 0, 100);
     const int16_t ma = (int16_t)cur;
+    b.ma = ma, b.mah = rc, b.fcc_mah = fcc, b.design_mah = dc;
     b.charging = ma > 0 && !(bs & 1u);  // current into the cell, not flagging discharge
     if (b.charging) b.usb = true;
     b.vsys_mv = b.usb ? 0 : mv;
+    const bool on_usb = b.usb || b.charging;
+    // (on battery: the voltage is under the load's sag — add back ~0.2 Ω × the discharge current, capped at 150 mV)
+    const uint16_t mv_rest = (uint16_t)((int)mv + (!on_usb && ma < 0 ? min(150, (-(int)ma) * 2 / 10) : 0));
+    const int want = on_usb ? (int)constrain((int)soc, 0, 100) * 10 : bq_of_mv(mv_rest);
+    if (bq_shown < 0 || (bq_was_charging && !b.charging)) {
+      bq_shown = (int16_t)want, bq_at = now;
+    } else {
+      const bool down = !on_usb && want < bq_shown, up = on_usb && want > bq_shown;
+      if (!down && !up) bq_at = now;
+      const int step = (int)((now - bq_at) / 6000);  // tenths: 1 % a minute
+      if (step > 0) {
+        bq_at += (uint32_t)step * 6000;
+        bq_shown = (int16_t)(down ? max(want, bq_shown - step) : up ? min(want, bq_shown + 2 * step) : want);
+      }
+    }
+    bq_was_charging = b.charging;
+    b.percent = (int8_t)(bq_shown >= 995 ? 100 : min(99, (bq_shown + 5) / 10));
   }
   portENTER_CRITICAL(&batt_mux);
   batt = b;
@@ -376,6 +413,13 @@ HaloBattery halo_battery() {
   const HaloBattery b = batt;
   portEXIT_CRITICAL(&batt_mux);
   return b;
+}
+HaloBattery halo_battery_refresh() {
+  ht_bus_lock();
+  batt_at = millis() - 2001;  // (battery_poll: due now)
+  battery_poll();
+  ht_bus_unlock();
+  return halo_battery();
 }
 static TaskHandle_t task;
 static DRAM_ATTR volatile uint32_t irq_us;
@@ -1201,7 +1245,8 @@ bool ht_begin() {
     return;
 #endif
 #ifdef HALO_BATTERY_BQ27220
-    LOG("battery: %s, %d%% (BQ27220), %u mV, usb %s, %s\n", b.present ? "present" : "none", b.percent, b.mv,
+    LOG("battery: %s, %d%% (BQ27220), %u mV, %+d mA, %u/%u mAh (design %u), usb %s, %s\n",
+        b.present ? "present" : "none", b.percent, b.mv, b.ma, b.mah, b.fcc_mah, b.design_mah,
         b.usb ? "yes" : "no", b.charging ? "charging" : "not charging");
     return;
 #endif

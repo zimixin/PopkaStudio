@@ -996,8 +996,22 @@ static void shade_tick(float dt, bool awake) {
         if (h.what >= SL_BRIGHT && f.x0 >= h.x0 && f.x0 <= h.x1 && f.y0 >= h.y0 && f.y0 <= h.y1) sh_slider = h.what;
       }
   }
+  // (the project's swipe for the quick settings panel: down pulls it as before, any other direction opens it at once)
+  if (sh_px == 0 && !sh_drag && f.drag_start && !f.owner) {
+    const uint8_t sd = swipe_dir_of(f);
+    if (swipe_target(sd) == -1 && halo_finger_claim(&sh_owner)) {
+      sh_side = f.x0 < CX ? 0 : 1, sh_start();
+      if (!f.horiz && sd == HALO_SW_DOWN) {
+        sh_drag = true, sh_px0 = 0, sh_y0 = f.y, sh_tw_to = -1;
+      } else {
+        sh_tween(SH_TRAVEL[sh_look], 260);
+      }
+      shade_anim(dt);
+      return;
+    }
+  }
   if (f.drag_start && !f.horiz && sh_slider < 0 && !sh_drag) {
-    const bool mine = f.owner == &sh_owner || (sh_px == 0 && f.y > f.y0 && halo_finger_claim(&sh_owner));
+    const bool mine = f.owner == &sh_owner || (sh_px == 0 && f.y > f.y0 && swipe_target(HALO_SW_DOWN) == -1 && halo_finger_claim(&sh_owner));
     if (mine) {
       if (sh_px == 0) sh_side = f.x0 < CX ? 0 : 1, sh_start();
       sh_drag = true, sh_px0 = sh_px, sh_y0 = f.y, sh_tw_to = -1;
