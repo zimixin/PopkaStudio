@@ -176,7 +176,7 @@ export function openMemory() {
     const screens = d.screens || [];
     if (screens.length) {
       const sec = el('div', 'mem-sec');
-      sec.append(el('div', 'mem-sec-h', T('Project screens and modules — fonts & icons in flash')));
+      sec.append(el('div', 'mem-sec-h', T('Project screens and modules — code, fonts & icons in flash')));
       if (!d.build_fresh) sec.append(el('div', 'mem-sys', T('The build is older than the project — press Load to refresh these numbers.')));
       const max = Math.max(...screens.map((s) => s.bytes || 0), 1);
       const table = el('ul', 'mem-screens');
@@ -184,19 +184,21 @@ export function openMemory() {
         const li = el('li', 'mem-screen');
         const top = el('div', 'mem-screen-top');
         top.append(el('b', '', s.name || '—'), el('span', 'mem-screen-meta', T('{0} layers', s.layers)),
-          el('span', 'mem-screen-v', bytes(s.bytes)));
+          el('span', 'mem-screen-v', s.bytes > 0 ? bytes(s.bytes) : '—'));
         li.append(top);
         li.append(bar((s.bytes || 0) / max, 'screen'));
-        if (s.assets && s.assets.length && s.bytes > 0) {
-          li.append(el('div', 'mem-screen-a', s.assets.slice(0, 4).map((a) => `${a.name} ${bytes(a.bytes)}`).join(' · ') +
-            (s.assets.length > 4 ? ' …' : '')));
-        }
+        const code = s.code || [];
+        const assets = s.assets || [];
+        const bits = [];
+        if (code.length) bits.push(T('code') + ': ' + code.slice(0, 4).map((a) => `${a.name} ${bytes(a.bytes)}`).join(' · ') + (code.length > 4 ? ' …' : ''));
+        if (assets.length) bits.push(assets.slice(0, 4).map((a) => `${a.name} ${bytes(a.bytes)}`).join(' · ') + (assets.length > 4 ? ' …' : ''));
+        if (bits.length && s.bytes > 0) li.append(el('div', 'mem-screen-a', bits.join(' — ')));
         table.append(li);
       }
       sec.append(table);
       body.append(sec);
     }
-    body.append(el('div', 'mem-foot-info', T('Fonts and icons of shared layers are counted in each screen that uses them. Assets in the firmware total: {0}.', bytes(d.assets_total || 0))));
+    body.append(el('div', 'mem-foot-info', T('Code, fonts and icons shared by several screens are counted in each screen that uses them. Assets in the firmware total: {0}.', bytes(d.assets_total || 0))));
   };
 
   const load = async () => {

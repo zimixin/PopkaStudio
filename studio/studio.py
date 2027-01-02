@@ -2671,12 +2671,93 @@ APP_ASSETS = {
 }
 
 
-def _project_screens_memory(project, folder):
+# Modules that draw themselves in the firmware's code and have no fonts or icons of their own (the games): the headers
+# whose compiled code belongs to the module (the layer's FL_* kind). Their flash size is code, not a font — measured
+# from the built firmware's debug line table (code_by_file).
+MODULE_CODE = {
+    "FL_SNKDOTS": ("games.h", "snake.h", "game_dots.h", "game_dots_rect.h"),
+    "FL_SNKSPACE": ("games.h", "snake.h", "game_space.h"),
+    "FL_SNKISO": ("games.h", "snake.h", "game_iso.h"),
+}
+
+
+def _code_tool():
+    """readelf: the system's, or one of the ESP32 core's toolchains (the arduino-cli data folder)."""
+    for name in ("readelf", "llvm-readelf"):
+        p = shutil.which(name)
+        if p:
+            return p
+    homes = ["~/.arduino15", os.path.join(ROOT, ".tools/arduino15")]
+    if WINDOWS:
+        homes = [os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~/AppData/Local")), "Arduino15")]
+        hits = sorted(glob.glob(os.path.join(os.path.expanduser(homes[0]), "packages/esp32/tools/*/*/bin/*-readelf.exe")))
+    else:
+        hits = sorted(h for home in homes
+                      for h in glob.glob(os.path.join(os.path.expanduser(home), "packages/esp32/tools/*/*/bin/*-readelf")))
+    return hits[-1] if hits else ""
+
+
+CODE_BY_FILE = {}  # (elf, mtime_ns, size) -> {source file's name: its code bytes}
+
+
+def code_by_file(folder):
+    """How many bytes of the firmware's code come from each source file (by its short name), from the ELF's DWARF line
+    table: inlined code counts for the header it was written in. {} — no build folder, no ELF or no readelf."""
+    elf = os.path.join(folder, "PopkaWatch.ino.elf") if folder else ""
+    try:
+        st = os.stat(elf)
+    except OSError:
+        return {}
+    key = (elf, st.st_mtime_ns, st.st_size)
+    if key in CODE_BY_FILE:
+        return CODE_BY_FILE[key]
+    tool, out = _code_tool(), ""
+    if tool:
+        try:
+            out = subprocess.run([tool, "--debug-dump=decodedline", elf], capture_output=True, text=True, errors="replace",
+                                 timeout=90).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+    # Rows: "file.h  line  0xADDR  view  x"; several rows share an address (inlined frames) — the last one is the
+    # innermost, the file the code was written in; a '-' row ends a sequence (whatever padding follows is not code).
+    at = {}
+    for ln in out.splitlines():
+        m = re.match(r"^(\S+)\s+(-|\d+)\s+0x([0-9a-fA-F]+)(?:\s|$)", ln)
+        if m:
+            at[int(m.group(3), 16)] = (m.group(1), m.group(2))
+    addrs = sorted(at)
+    tot = {}
+    for i, a in enumerate(addrs):
+        f, line = at[a]
+        if line == "-" or i + 1 >= len(addrs):
+            continue
+        n = addrs[i + 1] - a
+        if 0 < n <= 4096:  # (a gap between functions — alignment, not code)
+            tot[f] = tot.get(f, 0) + n
+    CODE_BY_FILE.clear()
+    CODE_BY_FILE[key] = tot
+    return tot
+
+
+def _project_build_dir(project):
+    """The firmware build folder of the project's board (the newest, when it was built more than once)."""
+    board = project.get("board") or "amoled175"
+    base = "PopkaWatch" if board == "amoled175" else "PopkaWatch-" + board
+    root = os.path.join(ROOT, "build")
+    dirs = [os.path.join(root, d) for d in (os.listdir(root) if os.path.isdir(root) else []) if d == base or d.startswith(base + "-")]
+    def stamp(d):
+        p = os.path.join(d, "PopkaWatch.ino.bin")
+        return os.path.getmtime(p) if os.path.exists(p) else 0
+    return max(dirs, key=stamp) if dirs else ""
+
+
+def _project_screens_memory(project, folder, code=None):
     lh = os.path.join(folder, "layers.h")
     if not os.path.exists(lh):
         return [], {}, 0
     txt = open(lh, encoding="utf-8").read()
     assets = _assets_sizes(folder)
+    code = code or {}
     meta = {}
     conf = os.path.join(folder, "assets/halo.conf")
     if os.path.exists(conf):
@@ -2721,11 +2802,17 @@ def _project_screens_memory(project, folder):
                 for a in icons.get(ic, []):
                     if a in assets:
                         used.add(a)
+        code_used = {}
         for k in set(re.findall(r"\bFL_[A-Z0-9_]+\b", block)):
             used |= app_used.get(k, set())
+            for h in MODULE_CODE.get(k, ()):
+                if code.get(h):
+                    code_used[h] = code[h]
         nm = names[idx] if idx < len(names) else f"Screen {idx}"
-        total = sum(assets[a] for a in used)
-        screens.append({"name": nm, "layers": layers, "bytes": total,
+        asset_bytes = sum(assets[a] for a in used)
+        code_bytes = sum(code_used.values())
+        screens.append({"name": nm, "layers": layers, "bytes": asset_bytes + code_bytes, "code_bytes": code_bytes,
+                        "code": sorted(({"name": h, "bytes": b} for h, b in code_used.items()), key=lambda x: -x["bytes"]),
                         "assets": sorted(({"name": a, "bytes": assets[a], "file": meta.get(a, "")} for a in used), key=lambda x: -x["bytes"])})
     screens.sort(key=lambda x: -x["bytes"])
     return screens, assets, sum(assets.values())
@@ -2779,7 +2866,8 @@ def device_memory(port=""):
 def memory_report(pid="1", port=""):
     project = read_project(pid) or {}
     folder = SKETCH
-    screens, assets, total_assets = _project_screens_memory(project, folder)
+    build = _project_build_dir(project)
+    screens, assets, total_assets = _project_screens_memory(project, folder, code_by_file(build))
     # is the build folder for this project? (the same screens, and the sketch not older than the project file)
     fresh = bool(screens) and len(screens) >= len(project.get("screens") or [])
     pp = project_path(pid)
@@ -2791,8 +2879,8 @@ def memory_report(pid="1", port=""):
         dev = device_memory(port)
     except Exception as e:  # noqa: BLE001 — the project part is still shown without a board
         err = str(e)[:200]
-    bin_path = os.path.join(ROOT, "build", "PopkaWatch-lcd185b", "PopkaWatch.ino.bin")
-    app_bin = os.path.getsize(bin_path) if os.path.exists(bin_path) else 0
+    bin_path = os.path.join(build, "PopkaWatch.ino.bin") if build else ""
+    app_bin = os.path.getsize(bin_path) if bin_path and os.path.exists(bin_path) else 0
     music_bin = os.path.getsize(os.path.join(ROOT, "firmware/music/music.bin")) if os.path.exists(os.path.join(ROOT, "firmware/music/music.bin")) else 0
     return {"screens": screens, "assets_total": total_assets, "build_fresh": fresh,
             "app_bin_bytes": app_bin, "music_bin_bytes": music_bin,
